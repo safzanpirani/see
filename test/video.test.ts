@@ -1,9 +1,9 @@
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  isYouTubeUrl, looksLikeVideo, parseOffset, resolveVideo, toOffset, videoCacheDir, VideoError,
+  isYouTubeUrl, looksLikeVideo, parseOffset, resolveVideo, toOffset, trimVideoCache, videoCacheDir, VideoError,
 } from "../src/video.ts";
 
 describe("looksLikeVideo", () => {
@@ -55,7 +55,8 @@ describe("converting a container Gemini does not take", () => {
     root = mkdtempSync(join(tmpdir(), "see-remux-"));
     // Stands in for `ffmpeg -y -i <in> … <out>`: copies, then fails on a "broken" input.
     writeFileSync(join(root, "ffmpeg"),
-      '#!/bin/sh\nfor out; do :; done\ncat "$3" > "$out"\n! grep -q broken "$3"\n');
+      '#!/bin/sh\nfor out; do :; done\necho run >> "$(dirname "$0")/runs"\ncat "$3" > "$out"\n' +
+      'grep -q growing "$3" && echo more >> "$3"\n! grep -q broken "$3"\n');
     chmodSync(join(root, "ffmpeg"), 0o755);
     process.env.PATH = `${root}:${PATH}`;
     process.env.XDG_CACHE_HOME = join(root, "cache");
@@ -75,6 +76,65 @@ describe("converting a container Gemini does not take", () => {
     expect(await converted(a)).toBe(first);
     clip("a", "green again");
     expect(readFileSync(await converted(a), "utf8")).toBe("green again");
+  });
+
+  const conversions = () => readFileSync(join(root, "runs"), "utf8").trim().split("\n").length;
+
+  test("other content with the size and time of the old one is converted again", async () => {
+    const path = clip("same-stat", "red");
+    const { atime, mtime } = statSync(path);
+    expect(readFileSync(await converted(path), "utf8")).toBe("red");
+    writeFileSync(path, "tan");
+    utimesSync(path, atime, mtime);
+    expect(readFileSync(await converted(path), "utf8")).toBe("tan");
+  });
+
+  test("the same content is one entry, whatever its path and time", async () => {
+    const path = clip("touched", "one film");
+    const first = await converted(path);
+    const before = conversions();
+    utimesSync(path, new Date(1_000), new Date(1_000));
+    expect(await converted(path)).toBe(first);
+    copyFileSync(path, join(root, "touched", "copy.ts"));
+    expect(await converted(join(root, "touched", "copy.ts"))).toBe(first);
+    expect(conversions()).toBe(before);
+  });
+
+  test("a recording that grows while it is converted is not kept as its final version", async () => {
+    const path = clip("live", "growing");
+    const during = await converted(path);
+    const finished = readFileSync(path, "utf8");
+    writeFileSync(path, "growing");
+    expect(await converted(path)).not.toBe(during);
+    writeFileSync(path, finished);
+    expect(readFileSync(await converted(path), "utf8")).toBe(finished);
+  });
+
+  test("a conversion that cannot be stored leaves no partial file", async () => {
+    const path = clip("blocked", "blocked film");
+    const out = await converted(path);
+    rmSync(out);
+    mkdirSync(out);
+    const before = readdirSync(videoCacheDir());
+    await expect(converted(path)).rejects.toThrow();
+    expect(readdirSync(videoCacheDir())).toEqual(before);
+    rmSync(out, { recursive: true });
+  });
+
+  test("the cache drops the least recently used files above its limit, never recent ones", async () => {
+    const [a, b, c] = ["aaaa", "bbbb", "cccc"].map((content) => clip(`lru-${content}`, content));
+    rmSync(videoCacheDir(), { recursive: true });
+    const paths: string[] = [];
+    for (const path of [a!, b!, c!, a!]) {   // a is used again, so b is the oldest
+      paths.push(await converted(path));
+      await Bun.sleep(20);
+    }
+    writeFileSync(join(videoCacheDir(), "remux-killed.part.mp4"), "");
+    const names = () => readdirSync(videoCacheDir()).map((name) => join(videoCacheDir(), name)).sort();
+    trimVideoCache(8);
+    expect(names()).toHaveLength(4);
+    trimVideoCache(8, Date.now() + 2 * 3_600_000);
+    expect(names()).toEqual([paths[0]!, paths[2]!].sort());
   });
 
   test("a failed conversion leaves nothing a later run could reuse", async () => {

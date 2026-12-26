@@ -128,5 +128,10 @@ describe("askVideo", () => {
     await askVideo(ref, { keys: "k1" });
     await askVideo(ref, { keys: "k1" });
     expect(uploads).toBe(1);
+
+    const edited = big.slice();
+    edited[edited.length - 1] = 1;
+    await askVideo({ ...ref, bytes: edited }, { keys: "k1" });
+    expect(uploads).toBe(2);
   }, 30_000);
 });

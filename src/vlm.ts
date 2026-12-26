@@ -314,8 +314,7 @@ async function uploadedFor(
 ): Promise<UploadEntry> {
   const cacheKey = createHash("sha256")
     .update(key).update("\0").update(ref.name ?? "").update("\0")
-    .update(String(ref.bytes.byteLength)).update("\0")
-    .update(ref.bytes.subarray(0, 65536))
+    .update(ref.bytes)
     .digest("hex").slice(0, 32);
 
   const cache = readUploadCache();

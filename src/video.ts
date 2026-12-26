@@ -11,13 +11,14 @@
  *   local file     used as-is, remuxed to mp4 first if the container is one
  *                  Gemini will not accept.
  *
- * Downloads are cached by site+id, so asking a second question about the same
- * clip costs nothing.
+ * Downloads are cached by site+id and conversions by the content of their
+ * source, so asking a second question about the same clip costs nothing. The
+ * cache drops what was used longest ago once it passes VIDEO_CACHE_LIMIT.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, join } from "node:path";
 import { onPath, run } from "./proc.ts";
 
 /** Containers Gemini accepts directly. Anything else has to be remuxed. */
@@ -73,6 +74,40 @@ export function looksLikeVideo(src: string): boolean {
 /** Where downloaded clips live. Shared with the OCR helper cache. */
 export const videoCacheDir = () =>
   join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "see", "videos");
+
+/** Room for the two largest videos the Files API takes (2 GB each), and some small ones. */
+export const VIDEO_CACHE_LIMIT = 5 * 1024 ** 3;
+
+/** Another `see` may still be converting or reading a file this recent. */
+const CACHE_IN_USE_MS = 60 * 60_000;
+
+/** Delete the least recently used cache files until the rest fits, and what a killed conversion left. */
+export function trimVideoCache(limitBytes = VIDEO_CACHE_LIMIT, now = Date.now()): void {
+  const dir = videoCacheDir();
+  // ctime: yt-dlp may give a fresh download the upload date as its mtime.
+  const files = readdirSync(dir).flatMap((name) => {
+    const st = statSync(join(dir, name), { throwIfNoEntry: false });
+    return st?.isFile() ? [{ name, size: st.size, usedAt: st.ctimeMs }] : [];
+  }).sort((a, b) => b.usedAt - a.usedAt);
+  let total = 0;
+  for (const { name, size, usedAt } of files) {
+    total += size;
+    if (now - usedAt < CACHE_IN_USE_MS) continue;
+    if (total <= limitBytes && !name.endsWith(".part.mp4")) continue;
+    rmSync(join(dir, name), { force: true });
+    total -= size;
+  }
+}
+
+/** Note that a cached file was used just now, and make room for it. */
+function touchCached(path: string): void {
+  try {
+    utimesSync(path, new Date(), new Date());
+    trimVideoCache();
+  } catch {
+    // A cache we cannot tidy is no reason to withhold the video.
+  }
+}
 
 export interface VideoSource {
   /** `"youtube"` is a URL Gemini fetches itself; `"file"` is bytes we must send. */
@@ -183,6 +218,7 @@ async function fetchDirect(url: string, opts: ResolveOptions): Promise<VideoSour
   if (!bytes) throw new VideoError("the download was empty");
 
   const resolved = GEMINI_VIDEO_MIME[ext] ? path : await remux(path, opts);
+  touchCached(resolved);
   return {
     kind: "file",
     path: resolved,
@@ -205,7 +241,20 @@ async function localFile(path: string, opts: ResolveOptions): Promise<VideoSourc
     return { kind: "file", path, mime, bytes: sizeOf(path), title: basename(path), downloaded: false, cached: false };
   }
   const out = await remux(path, opts);
+  touchCached(out);
   return { kind: "file", path: out, mime: "video/mp4", bytes: sizeOf(out), title: basename(path), downloaded: false, cached: false };
+}
+
+async function contentHash(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of Bun.file(path).stream()) hash.update(chunk);
+  return hash.digest("hex").slice(0, 32);
+}
+
+/** Changes whenever the file does, also when size and mtime were kept. */
+function fileVersion(path: string) {
+  const { ino, size, mtimeNs, ctimeNs } = statSync(path, { bigint: true });
+  return { size, id: [ino, size, mtimeNs, ctimeNs].join(" ") };
 }
 
 /** ffmpeg stream-copy into mp4. No re-encode, so it costs seconds, not minutes. */
@@ -218,21 +267,33 @@ async function remux(path: string, opts: ResolveOptions): Promise<string> {
   }
   const dir = videoCacheDir();
   mkdirSync(dir, { recursive: true });
-  const { size, mtimeMs } = statSync(path);
-  const stamp = createHash("sha256").update(`${resolve(path)}\0${size}\0${mtimeMs}`).digest("hex").slice(0, 12);
-  const out = join(dir, `remux-${stamp}.mp4`);
-  if (existsSync(out) && !opts.refresh) return out;
+  const version = fileVersion(path);
+  const named = (content: string) => join(dir, `remux-${version.size}-${content}.mp4`);
+  // Only a conversion of an equally large file can match. Without one, the
+  // hash is taken while ffmpeg reads, so the disk delivers the file once.
+  let content: string | undefined;
+  if (!opts.refresh && readdirSync(dir).some((name) => name.startsWith(`remux-${version.size}-`))) {
+    content = await contentHash(path);
+    const known = named(content);
+    if (statSync(known, { throwIfNoEntry: false })?.isFile()) return known;
+  }
   opts.onProgress?.(`remuxing ${basename(path)} → mp4`);
   const part = join(dir, `remux-${randomUUID()}.part.mp4`);
-  const r = await run("ffmpeg", [
-    "-y", "-i", path, "-c", "copy", "-movflags", "+faststart", part,
-  ], { timeoutMs: 600_000 });
-  if (r.code !== 0 || !existsSync(part)) {
+  try {
+    const [r, hashed] = await Promise.all([
+      run("ffmpeg", ["-y", "-i", path, "-c", "copy", "-movflags", "+faststart", part], { timeoutMs: 600_000 }),
+      content ?? contentHash(path),
+    ]);
+    if (r.code !== 0 || !existsSync(part)) {
+      throw new VideoError(`ffmpeg could not remux ${path}:\n  ${r.stderr.trim().split("\n").slice(-3).join("\n  ")}`);
+    }
+    // A recording still being written: ffmpeg and the hash saw different content.
+    const out = named(fileVersion(path).id === version.id ? hashed : randomUUID());
+    renameSync(part, out);
+    return out;
+  } finally {
     rmSync(part, { force: true });
-    throw new VideoError(`ffmpeg could not remux ${path}:\n  ${r.stderr.trim().split("\n").slice(-3).join("\n  ")}`);
   }
-  renameSync(part, out);
-  return out;
 }
 
 /**
@@ -297,6 +358,10 @@ export async function downloadVideo(url: string, opts: ResolveOptions = {}): Pro
   const resolved = GEMINI_VIDEO_MIME[ext]
     ? path
     : await remux(path, opts);
+  // A file older than this run is one --no-overwrites left alone: nothing was
+  // actually fetched. More reliable than reading yt-dlp's wording.
+  const cached = mtimeOf(resolved) < startedAt;
+  touchCached(resolved);
   return {
     kind: "file",
     path: resolved,
@@ -305,9 +370,7 @@ export async function downloadVideo(url: string, opts: ResolveOptions = {}): Pro
     title: title || basename(path),
     duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
     downloaded: true,
-    // A file older than this run is one --no-overwrites left alone: nothing was
-    // actually fetched. More reliable than reading yt-dlp's wording.
-    cached: mtimeOf(resolved) < startedAt,
+    cached,
   };
 }
 

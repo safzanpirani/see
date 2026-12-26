@@ -108,7 +108,9 @@ to configure. Three routes, cheapest first:
 
 Anything but a plain YouTube link is then sent to the model: inline under 12 MB,
 through the Files API above it. Both the download and the upload are cached, so
-a second question about the same clip costs one API call and nothing else.
+a second question about the same clip costs one API call and nothing else. The
+video cache (`~/.cache/see/videos`) holds up to 5 GB and drops what was used
+longest ago; files used within the last hour always stay.
 
 The default brief walks the video in order with `[mm:ss]` timestamps and
 transcribes dialogue and on-screen text. Ask a specific question instead when
