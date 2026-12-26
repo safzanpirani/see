@@ -3,8 +3,10 @@ import { probe, readSource, SourceError } from "../src/image.ts";
 
 describe("image input", () => {
   test("Bun.Image reports source dimensions and format", async () => {
-    const bytes = await Bun.file(`${import.meta.dir}/fixtures/checker.png`).bytes();
-    expect(await probe(bytes)).toEqual({ width: 200, height: 100, format: "png" });
+    const bytes = Uint8Array.fromBase64(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    );
+    expect(await probe(bytes)).toEqual({ width: 1, height: 1, format: "png" });
   });
 
   test("a missing file is a SourceError", async () => {

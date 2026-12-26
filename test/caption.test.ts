@@ -1,4 +1,4 @@
-import { expect, test, describe, beforeAll, afterEach } from "bun:test";
+import { expect, test, describe, beforeAll, afterEach, beforeEach } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +16,13 @@ const DIR = `${import.meta.dir}/fixtures/caption`;
 // on file order.
 const KEYS = "test-key";
 const realFetch = globalThis.fetch;
-afterEach(() => { globalThis.fetch = realFetch; });
+const env = { ...process.env };
+beforeEach(() => {
+  // The keys of the person who runs the tests would be tried after KEYS.
+  for (const name of ["SEE_API_KEYS", "GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEY"]) delete process.env[name];
+  process.env.XDG_CONFIG_HOME = "/nonexistent";
+});
+afterEach(() => { globalThis.fetch = realFetch; process.env = { ...env }; });
 const ONE_PIXEL_PNG = Uint8Array.fromBase64(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
 );
