@@ -1,5 +1,10 @@
-import { expect, test, describe } from "bun:test";
-import { isYouTubeUrl, looksLikeVideo, parseOffset, toOffset, VideoError } from "../src/video.ts";
+import { expect, test, describe, beforeAll, afterAll } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  isYouTubeUrl, looksLikeVideo, parseOffset, resolveVideo, toOffset, videoCacheDir, VideoError,
+} from "../src/video.ts";
 
 describe("looksLikeVideo", () => {
   test("recognises the links people actually paste", () => {
@@ -33,6 +38,52 @@ describe("looksLikeVideo", () => {
     expect(looksLikeVideo("/tmp/clip.MP4")).toBe(true);
     expect(looksLikeVideo("./recordings/screen.mov")).toBe(true);
     expect(looksLikeVideo("./recordings/screen.mkv")).toBe(true);
+  });
+});
+
+describe("converting a container Gemini does not take", () => {
+  const { PATH, XDG_CACHE_HOME } = process.env;
+  let root: string;
+  const clip = (dir: string, content: string) => {
+    mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(join(root, dir, "demo.mkv"), content);
+    return join(root, dir, "demo.mkv");
+  };
+  const converted = async (path: string) => (await resolveVideo(path)).path!;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "see-remux-"));
+    // Stands in for `ffmpeg -y -i <in> … <out>`: copies, then fails on a "broken" input.
+    writeFileSync(join(root, "ffmpeg"),
+      '#!/bin/sh\nfor out; do :; done\ncat "$3" > "$out"\n! grep -q broken "$3"\n');
+    chmodSync(join(root, "ffmpeg"), 0o755);
+    process.env.PATH = `${root}:${PATH}`;
+    process.env.XDG_CACHE_HOME = join(root, "cache");
+  });
+  afterAll(() => {
+    process.env.PATH = PATH;
+    if (XDG_CACHE_HOME === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = XDG_CACHE_HOME;
+    rmSync(root, { recursive: true });
+  });
+
+  test("each file and each new version of it gets its own copy", async () => {
+    const a = clip("a", "red");
+    const first = await converted(a);
+    expect(readFileSync(first, "utf8")).toBe("red");
+    expect(readFileSync(await converted(clip("b", "blue")), "utf8")).toBe("blue");
+    expect(await converted(a)).toBe(first);
+    clip("a", "green again");
+    expect(readFileSync(await converted(a), "utf8")).toBe("green again");
+  });
+
+  test("a failed conversion leaves nothing a later run could reuse", async () => {
+    await converted(clip("c", "fine"));
+    const c = clip("c", "broken");
+    const before = readdirSync(videoCacheDir());
+    await expect(converted(c)).rejects.toThrow(VideoError);
+    await expect(converted(c)).rejects.toThrow(VideoError);
+    expect(readdirSync(videoCacheDir())).toEqual(before);
   });
 });
 

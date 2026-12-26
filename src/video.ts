@@ -14,10 +14,10 @@
  * Downloads are cached by site+id, so asking a second question about the same
  * clip costs nothing.
  */
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { onPath, run } from "./proc.ts";
 
 /** Containers Gemini accepts directly. Anything else has to be remuxed. */
@@ -218,15 +218,20 @@ async function remux(path: string, opts: ResolveOptions): Promise<string> {
   }
   const dir = videoCacheDir();
   mkdirSync(dir, { recursive: true });
-  const out = join(dir, `${basename(path, extname(path))}-remux.mp4`);
+  const { size, mtimeMs } = statSync(path);
+  const stamp = createHash("sha256").update(`${resolve(path)}\0${size}\0${mtimeMs}`).digest("hex").slice(0, 12);
+  const out = join(dir, `remux-${stamp}.mp4`);
   if (existsSync(out) && !opts.refresh) return out;
   opts.onProgress?.(`remuxing ${basename(path)} → mp4`);
+  const part = join(dir, `remux-${randomUUID()}.part.mp4`);
   const r = await run("ffmpeg", [
-    "-y", "-i", path, "-c", "copy", "-movflags", "+faststart", out,
+    "-y", "-i", path, "-c", "copy", "-movflags", "+faststart", part,
   ], { timeoutMs: 600_000 });
-  if (r.code !== 0 || !existsSync(out)) {
+  if (r.code !== 0 || !existsSync(part)) {
+    rmSync(part, { force: true });
     throw new VideoError(`ffmpeg could not remux ${path}:\n  ${r.stderr.trim().split("\n").slice(-3).join("\n  ")}`);
   }
+  renameSync(part, out);
   return out;
 }
 

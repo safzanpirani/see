@@ -447,7 +447,7 @@ async function main() {
   const leftover = args.filter((a) => a.startsWith("-") && a !== "-");
   if (leftover.length) die(`unknown flag: ${leftover[0]}`);
   const src = args.shift() ?? die("need an image path, URL, or - for stdin");
-  const question = args.join(" ").trim() || DEFAULT_PROMPT;
+  const question = questionFrom(args);
   const answer = await askVlm(src, question, { model, key, quiet });
   const payload = json ? JSON.stringify({ source: src, question, answer }, null, 2) : answer;
   if (out && out !== true) await Bun.write(String(out), payload + "\n");
