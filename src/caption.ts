@@ -8,8 +8,8 @@
  * of new images costs only the missing ones.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, extname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { ask, KeysFailedError } from "./vlm.ts";
 import { readSource } from "./image.ts";
 
@@ -31,6 +31,8 @@ export interface CaptionOptions {
   extra?: string;
   /** Captions already written, keyed by stem. Those stems are skipped. */
   existing?: Record<string, string>;
+  /** Stems in `existing` whose image could be neither read nor tied to its caption: each one fails. */
+  unreadable?: ReadonlySet<string>;
   /** How many images in flight at once. */
   concurrency?: number;
   /** Attempts per image before giving up. */
@@ -181,19 +183,25 @@ export type Sources = Record<string, { path: string; sha256: string }>;
 /** Kept beside the captions, whose own shape other tools read. */
 const sourcesPath = (out: string) => `${out}.sources.json`;
 
-const hashOf = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const hashOf = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+
+/** Where the sources of exactly this captions text wait until the text itself is written. */
+const pendingSourcesPath = (out: string, captions: Uint8Array | string) => `${sourcesPath(out)}.${hashOf(captions).slice(0, 16)}`;
 
 /**
  * Check the captions in `out` against the images about to be captioned. A
  * caption whose image has changed is removed from `existing`, so it is made
  * again; one that belongs to a same-named image elsewhere is an error. So is one
  * without a recorded image (an older or hand-made file), unless `adopt` says
- * that these captions describe these images.
+ * that these captions describe these images. An image without a record that
+ * cannot be read either is only `unreadable`: its caption stays as it is.
  */
 export async function matchSources(
   targets: Target[], existing: Record<string, string>, out: string, adopt = false,
-): Promise<Sources> {
-  const file = sourcesPath(out);
+): Promise<{ sources: Sources; unreadable: Set<string> }> {
+  // A run that was stopped between its two writes left the matching record under the pending name.
+  const pending = pendingSourcesPath(out, readFileSync(out));
+  const file = existsSync(pending) ? pending : sourcesPath(out);
   let sources: Sources = {};
   if (existsSync(file)) {
     try {
@@ -202,12 +210,8 @@ export async function matchSources(
       throw new Error(`${file} exists but is not valid JSON — move it aside`);
     }
   }
-  const unknown = targets.filter(({ stem }) => stem in existing && !sources[stem]).map(({ stem }) => stem);
-  if (unknown.length && !adopt) {
-    throw new Error(`no record of the image behind ${unknown.length} caption(s) in ${out} ` +
-      `(${unknown.slice(0, 3).join(", ")}${unknown.length > 3 ? ", …" : ""}): ` +
-      "pass --adopt (MCP: adopt) if they describe these images, or use another --out to caption them anew");
-  }
+  const unknown: string[] = [];
+  const unreadable = new Set<string>();
   for (const { stem, path } of targets) {
     if (!(stem in existing)) continue;
     const known = sources[stem];
@@ -217,16 +221,37 @@ export async function matchSources(
       if (known.path !== path) throw nameClash(known.path, path, stem);
       if (sha256) delete existing[stem];
     } else if (sha256) {
+      if (!known) unknown.push(stem);
       sources[stem] = { path, sha256 };
+    } else {
+      unreadable.add(stem);
     }
   }
-  return sources;
+  if (unknown.length && !adopt) {
+    throw new Error(`no record of the image behind ${unknown.length} caption(s) in ${out} ` +
+      `(${unknown.slice(0, 3).join(", ")}${unknown.length > 3 ? ", …" : ""}): ` +
+      "pass --adopt (MCP: adopt) if they describe these images, or use another --out to caption them anew");
+  }
+  return { sources, unreadable };
 }
 
-/** Call after writing the captions: a source without its caption would vouch for an old one. */
-export function saveSources(out: string, sources: Sources): void {
-  writeFileSync(sourcesPath(out), JSON.stringify(
-    Object.fromEntries(Object.keys(sources).sort().map((k) => [k, sources[k]!])), null, 2) + "\n");
+const sortedJson = (record: Record<string, unknown>) =>
+  JSON.stringify(Object.fromEntries(Object.keys(record).sort().map((k) => [k, record[k]])), null, 2) + "\n";
+
+/**
+ * Write the captions and the images they belong to. Sorted keys: the files are
+ * rewritten after every image, so stable ordering keeps the diffs (and any git
+ * history of the dataset) readable. The sources go first, under a name that
+ * counts only once these very captions are in place, so a run stopped at any
+ * point leaves captions and sources that match.
+ */
+export function saveCaptions(out: string, captions: Record<string, string>, sources: Sources): void {
+  const text = sortedJson(captions);
+  const pending = pendingSourcesPath(out, text);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(pending, sortedJson(sources));
+  writeFileSync(out, text);
+  renameSync(pending, sourcesPath(out));
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -250,6 +275,13 @@ export async function captionAll(targets: Target[], opts: CaptionOptions = {}): 
       if (i >= total) return;
       const target = targets[i]!;
       const started = Date.now();
+
+      if (opts.unreadable?.has(target.stem)) {
+        const rec: CaptionRecord = { ...target, error: "cannot read the image, so its stored caption is not tied to it", ms: 0 };
+        records.push(rec);
+        await opts.onResult?.(rec, ++done, total);
+        continue;
+      }
 
       if (opts.existing && target.stem in opts.existing) {
         // An earlier run may have been made without the trigger.

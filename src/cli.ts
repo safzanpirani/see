@@ -15,7 +15,7 @@ import { isHttpUrl, looksLikeVideo, parseOffset, VIDEO_EXTS } from "./video.ts";
 import { watch } from "./watch.ts";
 import { availableBackends, BACKENDS, ocrImage } from "./ocr.ts";
 import {
-  captionAll, captionPrompt, collectTargets, IMAGE_EXTS, matchSources, saveSources, shotTypeHistogram,
+  captionAll, captionPrompt, collectTargets, IMAGE_EXTS, matchSources, saveCaptions, shotTypeHistogram,
 } from "./caption.ts";
 import type { Sources } from "./caption.ts";
 import type { BackendName } from "./ocr.ts";
@@ -252,7 +252,9 @@ async function main() {
         die(`${outPath} exists but is not valid JSON — move it aside or pass --no-resume`);
       }
     }
-    const sources: Sources = existing ? await matchSources(targets, existing, outPath, adopt) : {};
+    const { sources, unreadable }: { sources: Sources; unreadable?: Set<string> } = existing
+      ? await matchSources(targets, existing, outPath, adopt)
+      : { sources: {} };
     const todo = targets.filter((t) => !(existing && t.stem in existing));
 
     if (dryRun) {
@@ -273,21 +275,13 @@ async function main() {
     // The accumulator lives here rather than reading back from the run, which
     // does not exist yet while its own callbacks are firing.
     const acc: Record<string, string> = { ...(existing ?? {}) };
-    // Sorted keys: this file is rewritten after every image, so stable ordering
-    // keeps the diffs (and any git history of the dataset) readable.
-    const flush = async () => {
-      await Bun.write(outPath, JSON.stringify(
-        Object.fromEntries(Object.keys(acc).sort().map((k) => [k, acc[k]!])), null, 2) + "\n");
-      saveSources(outPath, sources);
-    };
-
     const run = await captionAll(targets, {
-      trigger, extra, prompt, existing, concurrency, retries, model, keys: key,
+      trigger, extra, prompt, existing, unreadable, concurrency, retries, model, keys: key,
       onResult: async (r, done, total) => {
         if (r.caption && !r.skipped) {
           acc[r.stem] = r.caption;
           sources[r.stem] = { path: r.path, sha256: r.sha256! };
-          await flush();
+          saveCaptions(outPath, acc, sources);
         }
         if (quiet) return;
         const label = r.error ? A.r("✗") : r.skipped ? A.d("·") : A.g("✓");
@@ -296,7 +290,7 @@ async function main() {
       },
     });
     Object.assign(acc, run.captions);
-    await flush();
+    saveCaptions(outPath, acc, sources);
 
     if (wantTxt) {
       for (const r of run.records) {

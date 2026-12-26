@@ -1,7 +1,7 @@
 import { expect, test, describe, beforeAll, afterEach, beforeEach } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -276,6 +276,62 @@ describe("a stored caption belongs to one image", () => {
     expect(caption("moved", "--dry-run").stdout).toContain("1 image(s), 0 to caption");
     writeFileSync(join(root, "moved/001.png"), "another picture");
     expect(caption("moved", "--dry-run").stdout).toContain("1 image(s), 1 to caption");
+    rmSync(root, { recursive: true });
+  });
+
+  test("CLI: an unreadable image fails alone when captions are adopted, and does not block the next run", () => {
+    const { root, out, caption } = twoSets();
+    writeFileSync(join(root, "setA/002.png"), "second picture");
+    symlinkSync(join(root, "gone.png"), join(root, "setA/003.png"));
+    const targets = join(root, "targets.json");
+    writeFileSync(targets, JSON.stringify(Object.fromEntries(["001", "002", "003"].map((s) => [s, join(root, "setA", `${s}.png`)]))));
+    const captions = { "001": "caption of setA", "002": "hand made", "003": "hand made too" };
+    writeFileSync(out, JSON.stringify(captions));
+    rmSync(`${out}.sources.json`);
+    for (const flags of [["--adopt", "--txt"], []]) {
+      const r = caption("targets.json", ...flags);
+      expect(r.code).toBe(1);
+      expect(r.stdout).toContain("1 failed: 003");
+      expect(r.stdout).toContain("CAPTIONS_WRITTEN 2\n");
+      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(captions);
+    }
+    expect(existsSync(join(root, "setA/002.txt"))).toBe(true);
+    expect(existsSync(join(root, "setA/003.txt"))).toBe(false);
+    rmSync(join(root, "setA/003.png"));
+    writeFileSync(join(root, "setA/003.png"), "back again");
+    expect(caption("targets.json").stderr).toContain("no record of the image behind 1 caption(s)");
+    expect(caption("targets.json", "--adopt").code).toBe(0);
+    expect(caption("targets.json").code).toBe(0);
+    rmSync(root, { recursive: true });
+  });
+
+  test("a run stopped between writing the captions and their sources resumes", async () => {
+    const { root, out, caption } = twoSets();
+    writeFileSync(join(root, "setA/002.png"), "second picture");
+    const sources = `${out}.sources.json`;
+    const before = readFileSync(sources);
+    // The model answers while something blocks the second write, like a kill just before it.
+    const calls = mockModel(() => {
+      rmSync(sources);
+      mkdirSync(sources);
+      return "second, portrait in a hall";
+    });
+    process.env.SEE_API_KEYS = KEYS;
+    const [near, far] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "0" });
+    await Promise.all([buildServer().connect(far), client.connect(near)]);
+    const r = await client.callTool({ name: "see_caption", arguments: { inputs: [join(root, "setA")], out } });
+    await client.close();
+    expect(r.isError).toBe(true);
+    expect(calls()).toBe(1);
+    rmSync(sources, { recursive: true });
+    writeFileSync(sources, before);
+
+    expect(JSON.parse(readFileSync(out, "utf8"))["002"]).toBe("second, portrait in a hall");
+    expect(caption("setA", "--dry-run").stdout).toContain("2 image(s), 0 to caption");
+    expect(caption("setA").stdout).toContain("CAPTIONS_WRITTEN 2\n");
+    expect(Object.keys(JSON.parse(readFileSync(sources, "utf8")))).toEqual(["001", "002"]);
+    expect(readdirSync(root).filter((name) => name.startsWith("captions.json")).sort()).toEqual(["captions.json", "captions.json.sources.json"]);
     rmSync(root, { recursive: true });
   });
 
