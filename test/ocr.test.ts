@@ -1,7 +1,7 @@
 import { expect, test, describe, beforeAll } from "bun:test";
-import sharp from "sharp";
 import { availableBackends, BACKENDS, ocrImage } from "../src/ocr.ts";
 import { SourceError } from "../src/image.ts";
+import { run } from "../src/proc.ts";
 
 const DIR = `${import.meta.dir}/fixtures`;
 const TEXT = `${DIR}/ocr-text.png`;
@@ -16,7 +16,12 @@ beforeAll(async () => {
     <text x="40" y="130" font-family="Helvetica,Arial,sans-serif" font-size="72"
           fill="black">${PHRASE}</text>
   </svg>`;
-  await sharp(Buffer.from(svg)).png().toFile(TEXT);
+  const source = `${DIR}/ocr-text.svg`;
+  await Bun.write(source, svg);
+  const converted = process.platform === "darwin"
+    ? await run("sips", ["-s", "format", "png", source, "--out", TEXT])
+    : await run("convert", [source, TEXT]);
+  if (converted.code !== 0) throw new Error(`could not make OCR fixture: ${converted.stderr}`);
 });
 
 describe("availableBackends", () => {

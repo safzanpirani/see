@@ -19,8 +19,8 @@ Show
 
 Sleep 1s
 
-# 1. ASCII layout — the default. No network, no model.
-Type "see demo/sample.png -w 84"
+# 1. Native image metadata. No network, no model.
+Type "see info demo/sample.png"
 Sleep 500ms
 Enter
 Sleep 5s
@@ -40,8 +40,8 @@ Sleep 6s
 Type "clear" Enter
 Sleep 500ms
 
-# 3. Structure + citable coordinates for an agent to point at.
-Type "see demo/sample.png -w 84 --edges --grid"
+# 3. Ask the vision model about layout and meaning.
+Type "see ask demo/sample.png 'summarise the dashboard layout and trend'"
 Sleep 500ms
 Enter
 Sleep 5s

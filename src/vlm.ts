@@ -1,16 +1,17 @@
 /**
- * The eyes of last resort. When the ASCII render is not enough — an unreadable
- * font, a photo, a format the decoder chokes on — we hand the raw bytes to a
- * real vision model and get prose back.
+ * Sends raw image bytes to a vision model and returns prose. Video goes the
+ * same way, either inline,
+ * via the Files API, or as a YouTube URL the model fetches for itself.
  *
  * Keys are tried in order and rotated on any failure, so a rate-limited or dead
  * key costs one retry rather than the whole run. If every key is out of quota
  * on the default model, we drop to an older one that has quota of its own.
  */
 
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /** Last resort in the key chain: one key (or a comma/newline list) per user.
  *  Resolved per call so a test (or a wrapper) can move it with XDG_CONFIG_HOME. */
@@ -34,6 +35,17 @@ export const DEFAULT_PROMPT =
   "preserving reading order and structure (headings, lists, code, UI labels, buttons). Then " +
   "describe the layout, and any diagrams, charts, or images. Be complete and literal — do not " +
   "summarise away detail, and do not speculate about anything you cannot actually see.";
+
+export const DEFAULT_VIDEO_PROMPT =
+  "Watch this video and describe it for someone who cannot see or hear it. Walk through what " +
+  "happens in order, with [mm:ss] timestamps for each beat. Transcribe all spoken dialogue and " +
+  "all on-screen text verbatim, attributing who says what where you can tell. Note the setting, " +
+  "who or what is on screen, camera work, cuts, and any music or notable sound. Be literal and " +
+  "complete — do not summarise away detail, and do not speculate beyond what is actually there.";
+
+/** Above this many raw bytes we upload via the Files API instead of inlining.
+ *  A generateContent request tops out at 20 MB, and base64 costs 4/3. */
+const INLINE_LIMIT = 12 * 1024 * 1024;
 
 /** Read `~/.config/see/key`, if it exists. Missing or unreadable is not an
  *  error — it is just one empty source in the chain. */
@@ -100,6 +112,31 @@ export interface AskResult {
 
 /** Ask a vision model about an image. Rotates keys until one answers. */
 export async function ask(bytes: Uint8Array, opts: AskOptions = {}): Promise<AskResult> {
+  const mime = sniffMime(bytes);
+  const body = JSON.stringify({
+    contents: [{
+      role: "user",
+      parts: [
+        { inline_data: { mime_type: mime, data: Buffer.from(bytes).toString("base64") } },
+        { text: opts.prompt ?? DEFAULT_PROMPT },
+      ],
+    }],
+  });
+  return generate(() => Promise.resolve(body), opts);
+}
+
+/**
+ * Run one request across every key, then across the fallback model, until one
+ * combination answers.
+ *
+ * `buildBody` takes the key it is building for, because a body may reference a
+ * Files API upload — and an upload belongs to the key that made it, so rotating
+ * to the next key means uploading again.
+ */
+async function generate(
+  buildBody: (key: string) => Promise<string>,
+  opts: AskOptions,
+): Promise<AskResult> {
   const keys = resolveKeys(opts.keys);
   if (!keys.length) {
     throw new Error(
@@ -111,16 +148,6 @@ export async function ask(bytes: Uint8Array, opts: AskOptions = {}): Promise<Ask
   // Only the default gets a fallback — an explicit --model is a choice, not a
   // default we are free to second-guess.
   const models = model === DEFAULT_MODEL ? [model, FALLBACK_MODEL] : [model];
-  const mime = sniffMime(bytes);
-  const body = JSON.stringify({
-    contents: [{
-      role: "user",
-      parts: [
-        { inline_data: { mime_type: mime, data: Buffer.from(bytes).toString("base64") } },
-        { text: opts.prompt ?? DEFAULT_PROMPT },
-      ],
-    }],
-  });
 
   const attempts: string[] = [];
   models:
@@ -134,7 +161,7 @@ export async function ask(bytes: Uint8Array, opts: AskOptions = {}): Promise<Ask
         const res = await gemini(`${ENDPOINT}/${encodeURIComponent(m)}:generateContent`, {
           method: "POST",
           headers: { "content-type": "application/json", "x-goog-api-key": keys[i]! },
-          body,
+          body: await buildBody(keys[i]!),
           signal: AbortSignal.timeout(opts.timeoutMs ?? 120_000),
         });
         if (!res.ok) {
@@ -209,4 +236,187 @@ export class KeysFailedError extends Error {
     const reasons = [...counts].map(([r, n]) => (n > 1 ? `${n}× ${r}` : r));
     return `all ${this.keyCount} key(s) failed: ${reasons.join("; ")}`;
   }
+}
+
+// ── video ────────────────────────────────────────────────────────────────────
+
+/** What to hand the model: a URL it fetches itself, or bytes we send. */
+export type VideoRef =
+  | { kind: "url"; uri: string }
+  | { kind: "bytes"; bytes: Uint8Array; mime: string; name?: string };
+
+export interface VideoAskOptions extends AskOptions {
+  /** Clip the model's attention to a window, in seconds. */
+  startSeconds?: number;
+  endSeconds?: number;
+  /** Frames sampled per second. Gemini's default is 1; raise it for fast action,
+   *  drop it below 1 for a long, slow video you want to cover cheaply. */
+  fps?: number;
+  /** Called while a large file uploads or is transcoded server-side. */
+  onProgress?: (line: string) => void;
+}
+
+/**
+ * Ask a vision model about a video.
+ *
+ * A YouTube URL goes across as a `file_data` part and Google fetches it. Local
+ * bytes are inlined when small, and pushed through the Files API when not —
+ * which also means waiting for Google to finish decoding them.
+ */
+export async function askVideo(ref: VideoRef, opts: VideoAskOptions = {}): Promise<AskResult> {
+  const metadata: Record<string, unknown> = {};
+  if (opts.startSeconds !== undefined) metadata.start_offset = `${opts.startSeconds}s`;
+  if (opts.endSeconds !== undefined) metadata.end_offset = `${opts.endSeconds}s`;
+  if (opts.fps !== undefined) metadata.fps = opts.fps;
+  const videoMetadata = Object.keys(metadata).length ? { video_metadata: metadata } : {};
+  const text = { text: opts.prompt ?? DEFAULT_VIDEO_PROMPT };
+
+  const build = async (key: string): Promise<string> => {
+    const media = ref.kind === "url"
+      ? { file_data: { file_uri: ref.uri } }
+      : ref.bytes.byteLength <= INLINE_LIMIT
+        ? { inline_data: { mime_type: ref.mime, data: Buffer.from(ref.bytes).toString("base64") } }
+        : { file_data: await uploadedFor(key, ref, opts) };
+    return JSON.stringify({
+      contents: [{ role: "user", parts: [{ ...media, ...videoMetadata }, text] }],
+    });
+  };
+  // Videos take longer to think about than stills, and an upload has already
+  // been paid for by the time the model starts.
+  return generate(build, { ...opts, timeoutMs: opts.timeoutMs ?? 600_000 });
+}
+
+/**
+ * Reuse an upload rather than pushing the same 30 MB again for a second
+ * question. An upload belongs to the key that made it, so the cache is keyed by
+ * key as well as content — by a hash of the key, because this file sits on disk.
+ *
+ * Google drops files after 48h, so a hit is confirmed with a HEAD-sized GET
+ * before we trust it: one small request against a whole re-upload.
+ */
+const uploadCachePath = () =>
+  join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "see", "uploads.json");
+
+type UploadEntry = { file_uri: string; mime_type: string };
+
+function readUploadCache(): Record<string, UploadEntry> {
+  try {
+    return JSON.parse(readFileSync(uploadCachePath(), "utf8")) as Record<string, UploadEntry>;
+  } catch {
+    return {};
+  }
+}
+
+async function uploadedFor(
+  key: string,
+  ref: Extract<VideoRef, { kind: "bytes" }>,
+  opts: VideoAskOptions,
+): Promise<UploadEntry> {
+  const cacheKey = createHash("sha256")
+    .update(key).update("\0").update(ref.name ?? "").update("\0")
+    .update(String(ref.bytes.byteLength)).update("\0")
+    .update(ref.bytes.subarray(0, 65536))
+    .digest("hex").slice(0, 32);
+
+  const cache = readUploadCache();
+  const hit = cache[cacheKey];
+  if (hit && await stillActive(key, hit.file_uri)) {
+    opts.onProgress?.("reusing the copy already uploaded to Google");
+    return hit;
+  }
+
+  const uploaded = await uploadFile(key, ref.bytes, ref.mime, ref.name ?? "video", opts.onProgress);
+  cache[cacheKey] = uploaded;
+  try {
+    mkdirSync(dirname(uploadCachePath()), { recursive: true });
+    writeFileSync(uploadCachePath(), JSON.stringify(cache, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // A cache we cannot write is a slower next run, not a failure.
+  }
+  return uploaded;
+}
+
+async function stillActive(key: string, uri: string): Promise<boolean> {
+  try {
+    const res = await gemini(uri, {
+      headers: { "x-goog-api-key": key },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return false;
+    return (await res.json() as FileMeta).state === "ACTIVE";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Push bytes through the Files API and wait until Google has finished decoding
+ * them. Files live 48h server-side and cost nothing.
+ */
+export async function uploadFile(
+  key: string,
+  bytes: Uint8Array,
+  mime: string,
+  displayName: string,
+  onProgress?: (line: string) => void,
+): Promise<{ file_uri: string; mime_type: string }> {
+  const base = "https://generativelanguage.googleapis.com";
+  const mb = (bytes.byteLength / 1024 / 1024).toFixed(1);
+  onProgress?.(`uploading ${displayName} (${mb} MB)`);
+
+  const start = await gemini(`${base}/upload/v1beta/files`, {
+    method: "POST",
+    headers: {
+      "x-goog-api-key": key,
+      "X-Goog-Upload-Protocol": "resumable",
+      "X-Goog-Upload-Command": "start",
+      "X-Goog-Upload-Header-Content-Length": String(bytes.byteLength),
+      "X-Goog-Upload-Header-Content-Type": mime,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ file: { display_name: displayName } }),
+  });
+  const uploadUrl = start.headers.get("x-goog-upload-url");
+  if (!start.ok || !uploadUrl) {
+    throw new Error(`files API start failed: HTTP ${start.status} ${(await start.text()).slice(0, 200)}`);
+  }
+
+  const put = await gemini(uploadUrl, {
+    method: "POST",
+    headers: {
+      "x-goog-api-key": key,
+      "X-Goog-Upload-Offset": "0",
+      "X-Goog-Upload-Command": "upload, finalize",
+      "content-length": String(bytes.byteLength),
+    },
+    body: bytes,
+  });
+  if (!put.ok) {
+    throw new Error(`files API upload failed: HTTP ${put.status} ${(await put.text()).slice(0, 200)}`);
+  }
+  let file = (await put.json() as { file?: FileMeta }).file;
+  if (!file?.uri || !file.name) throw new Error("files API upload returned no file handle");
+
+  // A video is not usable the instant it lands — Google decodes it first.
+  const deadline = Date.now() + 10 * 60_000;
+  while (file.state === "PROCESSING") {
+    if (Date.now() > deadline) throw new Error(`${displayName} was still PROCESSING after 10 minutes`);
+    onProgress?.("waiting for Google to finish processing the video");
+    await new Promise((r) => setTimeout(r, 3000));
+    const poll = await gemini(`${base}/v1beta/${file.name}`, { headers: { "x-goog-api-key": key } });
+    if (!poll.ok) throw new Error(`files API poll failed: HTTP ${poll.status}`);
+    file = await poll.json() as FileMeta;
+  }
+  if (file.state === "FAILED") {
+    throw new Error(`Google could not process ${displayName}: ${file.error?.message ?? "no reason given"}`);
+  }
+  return { file_uri: file.uri!, mime_type: file.mimeType ?? mime };
+}
+
+interface FileMeta {
+  name?: string;
+  uri?: string;
+  mimeType?: string;
+  state?: "PROCESSING" | "ACTIVE" | "FAILED";
+  error?: { message?: string };
 }

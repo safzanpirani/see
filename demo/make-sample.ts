@@ -1,7 +1,6 @@
 // Regenerates demo/sample.png — the image the demo tape looks at.
-// Deterministic, no network, no fonts beyond the system sans stack.
+// Deterministic, no network, no npm image library.
 //   bun run demo/make-sample.ts
-import sharp from "sharp";
 
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600">
   <rect width="960" height="600" fill="#ffffff"/>
@@ -37,5 +36,8 @@ const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600">
   <text x="620" y="582" font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#9ca3af">* forecast</text>
 </svg>`;
 
-await sharp(Buffer.from(svg)).png().toFile(new URL("./sample.png", import.meta.url).pathname);
+await using view = new Bun.WebView({ width: 960, height: 600 });
+await view.navigate(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
+const png = await view.screenshot({ format: "png", encoding: "buffer" });
+await Bun.write(new URL("./sample.png", import.meta.url), png);
 console.log("wrote demo/sample.png");

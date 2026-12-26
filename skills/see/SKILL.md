@@ -1,19 +1,20 @@
 ---
 name: see
-description: Read an image when you have no vision, or bulk-caption an image set — a screenshot, diagram, photo, chart, PDF page, or an image URL. `see ocr` extracts text locally with the OS recogniser (free, offline, sub-second); `see ask` sends it to a vision model for meaning; `see <img>` renders an ASCII layout map. `see caption` bulk-captions a folder into stem-keyed JSON for LoRA training. Use when the user references an image/screenshot/diagram/mockup by path or URL, asks to caption a dataset or training set, pastes a share link (share.safzan.dev, CleanShot, imgur, a CDN), asks "what does this say/show", asks you to transcribe or OCR an image, compare a UI against a design, debug from a screenshot of an error, or when a tool hands back an image path you must act on. Also use instead of writing any ad-hoc pixel-decoding, ASCII-art, or image-parsing script yourself.
+description: Read an image or watch a video when you have no vision, or bulk-caption an image set. `see ocr` extracts text locally with the OS recogniser; `see ask` and bare `see IMAGE` send images to a vision model; `see video` watches local clips and supported links; `see caption` captions folders for training. Use for screenshots, diagrams, photos, charts, recordings, image or video URLs, OCR, visual questions, UI comparison, and media handed back by another tool.
 ---
 
 # see
 
 Global CLI (`~/Development/see`, on PATH). Takes a path, an http(s) URL, or `-` for stdin.
-Full flags: `see --help`. MCP tools mirror it: `see_ocr`, `see_ask`, `see_caption`,
-`see_render`, `see_info`, `see_ocr_backends`.
+Full flags: `see --help`. MCP tools mirror it: `see_ocr`, `see_ask`, `see_video`,
+`see_caption`, `see_info`, `see_ocr_backends`.
 
 | you need | command |
 | --- | --- |
 | the words — logs, code, errors, docs, UI labels | `see ocr <src>` |
 | meaning — what a photo shows, which button is disabled, what a chart implies | `see ask <src> [question]` |
-| layout — where blocks sit, page proportions | `see <src> -w 100 --grid` |
+| a video, or a link to one | `see video <file\|link> [question]` |
+| image meaning or layout | `see ask <src> [question]` |
 | pixel dimensions | `see info <src>` |
 | captions for a folder of training images | `see caption <dir> --trigger "<tok>" --txt` |
 
@@ -24,14 +25,28 @@ error means `~/.config/see/key` is missing. Both take one image per call.
 
 ## Do not
 
-- **Never `-m braille`.** Each glyph is one opaque codepoint to you — the eight dots
-  inside it are invisible in the token stream. It is for humans at a terminal.
-- **Never read text off an ASCII render.** Glyphs smaller than a cell were averaged away.
-  Squinting at `:::` guessing letters means you want `see ocr` or `see ask`.
-- **Never write your own decoder** — no PIL/sharp/base64/pixel-forensics script, no
-  hand-rolled braille or ASCII converter. That loop is what `see` exists to end.
-- **Never paste a full render into your reply.** Hundreds of lines, and the user can
-  already see the image.
+- **Never write your own decoder.** No PIL, Sharp, base64 or pixel-forensics script.
+  Use `see ocr` or `see ask`.
+- **Never extract frames yourself.** No ffmpeg-into-a-contact-sheet, no captioning
+  stills one by one. `see video` sends the video itself and hears the audio too.
+
+## Video
+
+`see video <file|link>` — or just `see <link>`, which routes a pasted YouTube, Instagram,
+TikTok, X, Reddit or Vimeo URL to the same place. Downloads happen for you; do not run
+yt-dlp yourself first.
+
+- **Ask a question rather than taking the default.** The default walks the whole video with
+  `[mm:ss]` timestamps and a full transcript — right for an unknown clip, wasteful when you
+  want one fact.
+- **Window it.** `--start 12:30 --end 14:00` on a long video is the difference between a
+  cheap call and an expensive one. Both take `90`, `1:30` or `1m30s`.
+- **`--fps`** defaults to 1. Raise it for fast action or a UI glitch; drop below 1 for a
+  long talking-head video.
+- Downloads and uploads are both cached, so a follow-up question about the same clip is
+  nearly free — ask several narrow questions instead of one giant one.
+- A private/age-gated YouTube link falls back to yt-dlp on its own. A logged-in Instagram
+  post needs `--cookies-from chrome`; only reach for that after a plain run fails.
 
 ## Asking well
 
@@ -40,8 +55,7 @@ Say what you want back: `see ask err.png "transcribe the stack trace verbatim"`,
 question you get a description plus every visible string in reading order — the right
 first move on an unknown image.
 
-On a big image, `see <src> --grid` labels columns and rows so you can name a region, then
-aim `see ask` at it ("transcribe the panel in the lower right").
+For a large image, ask about a named region, for example "transcribe the panel in the lower right".
 
 ## Bulk captioning
 

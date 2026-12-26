@@ -2,21 +2,21 @@
 
 Look at an image without eyes.
 
-`see` gives a text-only model three ways to look at an image: a local ASCII
-render for **layout**, the OS text recogniser for **words**, and a vision model
-for **understanding**. Only the last one costs an API call.
+`see` gives a text-only model two ways to inspect an image: the OS text
+recogniser for words, and a vision model for meaning and layout. It also watches
+video from a local file or any link yt-dlp can fetch.
 
 ![see in action](demo/see-demo.gif)
 
 ```bash
-see shot.png                                  # ASCII layout, sized to your terminal
+see shot.png                                  # describe an image with a vision model
 see ocr shot.png                              # the text, offline and free
-see ask shot.png                              # what it means (vision model)
+see ask shot.png "which button is disabled?"  # ask a specific visual question
+see https://youtu.be/dQw4w9WgXcQ              # paste a video link, get a description
+see video clip.mp4 "when does the UI glitch?" # watch a local video
 see caption ./dataset --trigger "ohwx woman" --txt   # bulk-caption a training set
-see diagram.png --edges --grid                # structure + citable coordinates
 see https://share.safzan.dev/slQAA8YB.webp    # URLs work directly
-see ask photo.jpg "what model is the laptop?" # ask a vision model instead
-cat shot.png | see - -q > shot.txt            # stdin → file
+cat shot.png | see - -q > description.txt     # stdin → file
 ```
 
 ## Install
@@ -27,31 +27,9 @@ bun link                  # puts `see` on your PATH
 # or: bun run build:local # → dist/see, a standalone binary
 ```
 
-Requires [Bun](https://bun.sh). Decoding is [sharp](https://sharp.pixelplumbing.com)
-(PNG, JPEG, WebP, AVIF, GIF, TIFF, SVG).
-
-## What ASCII can and cannot do for a model
-
-An ASCII render carries **layout**: where the panels, columns, boxes and blocks
-of text are, and roughly how big. It does not carry **text** — any glyph smaller
-than one character cell is averaged into a `:` and is gone for good.
-
-**Braille is worse, not better.** It looks like eight times the detail because a
-human eye resolves the dots inside each glyph. A language model does not: `⣿` is
-one opaque codepoint, and nothing in the token stream says which of its eight
-dots are set. Handing braille to a text model reliably sends it off to write a
-decoder and render a PNG — the exact pixel-forensics loop this tool exists to
-avoid. `-m braille` is kept for humans looking at a terminal, and `see` warns
-when you use it.
-
-So the workflow is:
-
-1. `see info shot.png` — real dimensions.
-2. `see shot.png -w 100 --grid` — one cheap pass for layout, with a coordinate
-   ruler you can cite ("the button at column 40, row 12").
-3. `see ocr shot.png` — pull the words out locally. Free, offline, sub-second.
-4. `see ask shot.png` — when you need meaning rather than strings, or when OCR
-   comes back empty or mangled.
+Requires Bun 1.4 or newer. `see info` uses `Bun.Image` for native metadata, and
+the demo uses `Bun.WebView` for native SVG capture. There is no Sharp or libvips
+dependency.
 
 ## Bulk captioning (`see caption`)
 
@@ -110,28 +88,55 @@ recognition language.
 **OCR gives you strings, not meaning.** It will not tell you which button is
 disabled, what a chart implies, or what a photo is of. That is `see ask`.
 
-## Modes
+## Video (`see video`)
 
-| mode | cell | good for |
-| --- | --- | --- |
-| `ascii` | 1 sample | layout, diagrams, big shapes — safe for models |
-| `braille` | 2×4 samples | human eyes on a terminal; **unreadable to a model** |
+```bash
+see https://youtu.be/dQw4w9WgXcQ                     # a pasted link just works
+see video https://www.instagram.com/nasa/reel/DH_hyJbprmG/
+see video talk.mp4 --start 12:30 --end 14:00 "what does the slide say?"
+see video screen.mkv "at what point does the layout break?"
+```
 
-Character ramps (`--charset`, or `see charsets`): `ascii`, `dense`, `simple`,
-`blocks`, `binary` — or pass your own literal ramp, darkest character first.
+Gemini watches video natively, so there is no frame-extraction step and nothing
+to configure. Three routes, cheapest first:
 
-Polarity is auto-detected: a dark screenshot with light text is inverted so ink
-always renders as dense characters. Override with `--invert` / `--no-invert`.
+| you paste | what happens |
+| --- | --- |
+| a YouTube link | handed to Gemini as a URL — it fetches the video itself. No download, no upload. |
+| any other link | `yt-dlp` pulls it down (Instagram, TikTok, X, Reddit, Vimeo, Twitch, …) |
+| a file or a direct video URL | used as-is, or fetched with a plain GET |
 
-## Vision-model fallback
+Anything but a plain YouTube link is then sent to the model: inline under 12 MB,
+through the Files API above it. Both the download and the upload are cached, so
+a second question about the same clip costs one API call and nothing else.
 
-This is the part that actually reads an image. `see ask <src> [question]` sends
+The default brief walks the video in order with `[mm:ss]` timestamps and
+transcribes dialogue and on-screen text. Ask a specific question instead when
+you have one — it is cheaper and sharper.
+
+- `--start` / `--end` take `90`, `1:30` or `1m30s`. Watching a two-minute window
+  of an hour-long video costs a two-minute window.
+- `--fps N` sets frames sampled per second (default 1). Raise it for fast action,
+  drop it below 1 to cover a long, static talk cheaply.
+- Downloads are capped at 720p (`--max-height`) — the model samples about a frame
+  a second, so more pixels buy upload time, not understanding.
+- A private, age-gated or members-only YouTube video is one Gemini refuses to
+  fetch; `see` notices the refusal and re-runs it through yt-dlp automatically.
+  `--download` skips straight there.
+- Logged-in posts need cookies: `--cookies-from chrome` (any browser yt-dlp
+  supports).
+- Containers Gemini will not take (`.mkv`, `.ts`) are stream-copied to mp4 with
+  ffmpeg — no re-encode.
+
+Requires [yt-dlp](https://github.com/yt-dlp/yt-dlp) for links, and ffmpeg for
+merged downloads and remuxing. Neither is needed for a plain mp4 you already have.
+
+## Vision model
+
+`see <src> [question]` and `see ask <src> [question]` send
 the bytes to Gemini (`gemini-3.5-flash-lite` by default) and prints prose. With
 no question you get a full description plus a verbatim transcript of every
 visible string.
-
-`--describe` prints the art *and* the description. A local decode failure falls
-back to the model automatically — `--no-fallback` turns that off.
 
 Keys are tried in order and rotated past any that 429s, dies, or gets blocked:
 
@@ -161,14 +166,13 @@ explicit choice is not one to second-guess.
 ## Agent skill
 
 `skills/see/SKILL.md` is an [Agent Skill](https://docs.claude.com/en/docs/agents-and-tools/agent-skills)
-that teaches a coding agent when to reach for `see` — and, importantly, when not to
-(no braille, no reading text off the ramp, no home-grown pixel decoders). Install it by
-copying the folder into `~/.claude/skills/`.
+that teaches a coding agent when to use OCR, image understanding, video and
+bulk captioning. Install it by copying the folder into `~/.claude/skills/`.
 
 ## MCP server
 
-Expose the whole thing to an agent as tools — `see_render`, `see_ocr`,
-`see_ocr_backends`, `see_caption`, `see_ask`, `see_info`:
+Expose the whole thing to an agent as tools: `see_ocr`, `see_ocr_backends`,
+`see_caption`, `see_ask`, `see_video`, `see_info`.
 
 ```bash
 claude mcp add see -- bun run /path/to/see/src/mcp.ts
@@ -177,21 +181,6 @@ claude mcp add see -- bun run /path/to/see/src/mcp.ts
 ## Flags
 
 ```
-render
-  -w, --width N        output columns (default: terminal width, capped at 200)
-  -m, --mode M         ascii | braille
-  -c, --charset C      ramp name or a literal ramp
-      --invert         force light-on-dark handling
-      --no-invert      disable the auto polarity guess
-      --color          ANSI truecolor output
-      --edges [N]      Sobel edge glyphs above threshold N
-      --grid [N]       coordinate ruler every N cells (default 10)
-      --crop L,T,W,H   crop in source pixels before scaling
-      --aspect R       cell height:width ratio (default 2.1)
-      --threshold N    braille ink cutoff 0-255 (default: Otsu)
-      --no-normalize   skip contrast stretching
-      --bg COLOR       matte behind transparency (default #ffffff)
-
 caption
       --out FILE       stem-keyed JSON output (default captions.json)
       --trigger TOK    LoRA trigger token to prefix every caption
@@ -200,6 +189,14 @@ caption
       --concurrency N  images in flight (default 4)
       --prompt-file F  replace the built-in brief · --extra TEXT appends to it
       --dry-run        list the work and print the brief, call nothing
+
+video
+      --start T        skip to T (90, 1:30 or 1m30s) · --end T stops there
+      --fps N          frames sampled per second (default 1)
+      --max-height N   cap the yt-dlp download (default 720)
+      --download       fetch YouTube with yt-dlp instead of streaming it
+      --cookies-from B pass --cookies-from-browser B to yt-dlp
+      --refresh        re-download even if the clip is cached
 
 ocr
       --backend B      vision | windows | tesseract | tesseract.js
@@ -230,8 +227,6 @@ bun run check     # typecheck + tests
 
 MIT licensed.
 
-`ocr.ts` owns every platform backend behind one `ocrImage()` call, and
-`caption.ts` the bulk loop (resume, retry, concurrency, histogram).
-`render.ts` is pure (samples → lines) and holds every pixel decision.
-`image.ts` is the only file that knows about sharp. `core.ts` joins them, and
-`cli.ts` / `mcp.ts` are thin frontends over that one `view()` call.
+`ocr.ts` owns every platform backend behind one `ocrImage()` call. `caption.ts`
+owns the resumable bulk loop. `image.ts` owns source loading and `Bun.Image`
+metadata. `cli.ts` and `mcp.ts` are the two frontends.

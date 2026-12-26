@@ -13,11 +13,11 @@
  * OCR returns strings, not meaning. For "which button is disabled" or "what is
  * this a photo of", the vision model in `vlm.ts` is still the answer.
  */
-import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, existsSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { readSource } from "./image.ts";
+import { onPath, run } from "./proc.ts";
 
 export type BackendName = "vision" | "windows" | "tesseract" | "tesseract.js";
 export const BACKENDS: BackendName[] = ["vision", "windows", "tesseract", "tesseract.js"];
@@ -32,32 +32,6 @@ export interface OcrResult {
 /** Where we cache the compiled Vision helper. */
 const cacheDir = () =>
   join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "see");
-
-/** Run a command, capturing stdout/stderr. Never throws on a non-zero exit. */
-function run(
-  cmd: string, args: string[], opts: { input?: string; timeoutMs?: number } = {},
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "", stderr = "";
-    const timer = setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs ?? 120_000);
-    child.stdout.on("data", (d) => (stdout += d));
-    child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      resolve({ code: 127, stdout, stderr: String(e) });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code: code ?? 1, stdout, stderr });
-    });
-    if (opts.input !== undefined) child.stdin.end(opts.input);
-    else child.stdin.end();
-  });
-}
-
-const onPath = async (bin: string) =>
-  (await run(process.platform === "win32" ? "where" : "which", [bin], { timeoutMs: 5000 })).code === 0;
 
 // ── macOS: Vision.framework ──────────────────────────────────────────────────
 
@@ -75,8 +49,9 @@ guard args.count > 1,
     exit(2)
 }
 let request = VNRecognizeTextRequest()
-request.recognitionLevel = .accurate
+request.recognitionLevel = .fast
 request.usesLanguageCorrection = true
+request.usesCPUOnly = true
 if args.count > 2 { request.recognitionLanguages = Array(args[2...]) }
 do {
     try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
@@ -98,10 +73,10 @@ export async function ensureVisionBinary(): Promise<string> {
   const bin = join(dir, "vision-ocr");
   const src = join(dir, "vision-ocr.swift");
   mkdirSync(dir, { recursive: true });
-  // Recompile if the source changed (a `see` upgrade) or the binary is missing.
-  const stale = !existsSync(bin) ||
-    (existsSync(src) && statSync(src).mtimeMs > statSync(bin).mtimeMs);
-  if (!existsSync(src) || stale) writeFileSync(src, VISION_SWIFT);
+  // Recompile if the embedded source changed in a `see` upgrade.
+  const changed = !existsSync(src) || readFileSync(src, "utf8") !== VISION_SWIFT;
+  const stale = !existsSync(bin) || changed;
+  if (changed) writeFileSync(src, VISION_SWIFT);
   if (existsSync(bin) && !stale) return bin;
   const r = await run("swiftc", ["-O", "-o", bin, src], { timeoutMs: 180_000 });
   if (r.code !== 0 || !existsSync(bin)) {

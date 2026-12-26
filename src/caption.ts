@@ -13,7 +13,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { ask, KeysFailedError } from "./vlm.ts";
 import { readSource } from "./image.ts";
 
-/** Extensions we will hand to the model. Matches what sharp/Gemini accept. */
+/** Extensions Gemini accepts as image inputs. */
 export const IMAGE_EXTS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif"];
 
 export interface Target {

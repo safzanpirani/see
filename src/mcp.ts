@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 /**
- * see-mcp — the renderer as a Model Context Protocol server over stdio,
- * so a model with no vision can call it directly instead of shelling out.
+ * see-mcp — image, OCR and video tools over Model Context Protocol stdio.
  *
  * Run:   bun run src/mcp.ts
  * Register with Claude Code:
@@ -12,11 +11,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { MODES, VIEW_DEFAULTS, view } from "./core.ts";
-import type { Mode } from "./core.ts";
 import { probe, readSource } from "./image.ts";
-import { RAMP_NAMES } from "./render.ts";
 import { ask, DEFAULT_MODEL, DEFAULT_PROMPT } from "./vlm.ts";
+import { parseOffset } from "./video.ts";
+import { watch } from "./watch.ts";
 import { availableBackends, BACKENDS, ocrImage } from "./ocr.ts";
 import { captionAll, collectTargets, matchSources, saveSources, shotTypeHistogram } from "./caption.ts";
 import type { Sources } from "./caption.ts";
@@ -28,69 +26,9 @@ const text = (t: string, isError = false) =>
 export function buildServer(): McpServer {
   const server = new McpServer({ name: "see", version: "0.1.0" });
 
-  server.registerTool("see_render", {
-    title: "Render an image as readable text",
-    description:
-      "Convert a local image file or http(s) URL into ASCII art. Good for LAYOUT ONLY: where the " +
-      "panels, boxes, columns and blocks of text sit, and roughly how big they are. It CANNOT give " +
-      "you the text — any glyph smaller than a character cell is gone, and braille mode is worse " +
-      "than useless to you (each braille glyph is one opaque codepoint, not eight readable dots). " +
-      "To read words, transcribe UI, or identify anything, call see_ask. Tips: edges=true sharpens " +
-      "boxes and borders; grid adds a coordinate ruler so you can cite positions and then crop into " +
-      "one region on a second pass.",
-    inputSchema: {
-      source: z.string().describe("Path to an image file, or an http(s) URL."),
-      width: z.number().int().min(4).max(400).optional()
-        .describe(`Output columns (default ${VIEW_DEFAULTS.width}). More = more detail = more tokens.`),
-      mode: z.enum(MODES as [Mode, ...Mode[]]).optional()
-        .describe("'ascii' (default). 'braille' renders for a human terminal and is unreadable to you."),
-      charset: z.string().optional()
-        .describe(`ASCII ramp: ${RAMP_NAMES.join(", ")}, or a literal ramp string (darkest first).`),
-      invert: z.boolean().optional()
-        .describe("Force ink polarity. Omit to auto-detect light-on-dark sources."),
-      edges: z.boolean().optional().describe("Overlay Sobel edge glyphs — sharpens boxes and borders."),
-      grid: z.number().int().min(2).max(50).optional()
-        .describe("Draw a coordinate ruler every N cells, for citing positions."),
-      crop: z.string().optional()
-        .describe("Crop before scaling: 'left,top,width,height' in SOURCE pixels."),
-      threshold: z.number().int().min(0).max(255).optional()
-        .describe("Braille ink cutoff. Omit for automatic (Otsu) thresholding."),
-    },
-    annotations: { readOnlyHint: true, openWorldHint: true },
-  }, async ({ source, width, mode, charset, invert, edges, grid, crop, threshold }) => {
-    let cropRect;
-    if (crop) {
-      const parts = crop.split(",").map((p) => Number(p.trim()));
-      if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
-        return text(`crop must be 'left,top,width,height' in source pixels (got '${crop}')`, true);
-      }
-      const [left, top, w, h] = parts as [number, number, number, number];
-      cropRect = { left, top, width: w, height: h };
-    }
-    try {
-      const r = await view(source, {
-        width: width ?? VIEW_DEFAULTS.width,
-        mode: mode ?? "ascii",
-        charset: charset ?? VIEW_DEFAULTS.charset,
-        invert: invert ?? "auto",
-        edges: edges ?? false,
-        grid: grid ?? false,
-        crop: cropRect,
-        threshold: threshold ?? "auto",
-      });
-      const i = r.info;
-      const header = `${i.format} ${i.srcWidth}x${i.srcHeight} → ${i.cols}x${i.rows} ${i.mode}` +
-        `${i.inverted ? " (auto-inverted: light-on-dark source)" : ""}`;
-      return text(`${header}\n\n${r.text}`);
-    } catch (e) {
-      return text(e instanceof Error ? e.message : String(e), true);
-    }
-  });
-
   server.registerTool("see_info", {
     title: "Inspect image dimensions",
-    description: "Report an image's pixel dimensions, format, alpha and page count without rendering it. " +
-      "Use this first to pick a sensible width, or to compute crop coordinates.",
+    description: "Report an image's pixel dimensions and format using Bun.Image metadata.",
     inputSchema: {
       source: z.string().describe("Path to an image file, or an http(s) URL."),
     },
@@ -99,7 +37,6 @@ export function buildServer(): McpServer {
     try {
       const m = await probe(await readSource(source));
       return text(`${source}\n  ${m.width}x${m.height}  ${m.format}` +
-        `${m.hasAlpha ? "  alpha" : ""}${m.pages > 1 ? `  ${m.pages} pages` : ""}` +
         `\n  aspect ${(m.width / (m.height || 1)).toFixed(2)}`);
     } catch (e) {
       return text(e instanceof Error ? e.message : String(e), true);
@@ -224,7 +161,7 @@ export function buildServer(): McpServer {
       "what a photo shows, which control is disabled, what a chart implies, how a layout should be " +
       "rebuilt. For plain text extraction prefer see_ocr, which is local, free and faster — fall back " +
       "here when OCR returns nothing, mangles the text, or the question is not answerable from " +
-      "strings alone.",
+      "strings alone. Images only — for a video file or a video link, call see_video.",
     inputSchema: {
       source: z.string().describe("Path to an image file, or an http(s) URL."),
       question: z.string().optional()
@@ -237,6 +174,53 @@ export function buildServer(): McpServer {
       const bytes = await readSource(source);
       const r = await ask(bytes, { prompt: question ?? DEFAULT_PROMPT, model });
       return text(r.text);
+    } catch (e) {
+      return text(e instanceof Error ? e.message : String(e), true);
+    }
+  });
+
+  server.registerTool("see_video", {
+    title: "Watch a video",
+    description:
+      "Watch a video and get prose back: what happens, with timestamps, plus spoken dialogue and " +
+      "on-screen text transcribed. Takes a local video file, a direct video URL, or a link to " +
+      "YouTube, Instagram, TikTok, X, Reddit, Vimeo and anything else yt-dlp handles — paste the " +
+      "link as-is, it is downloaded for you. This is the ONLY way for you to see moving pictures; " +
+      "do not try to read video frames with see_ocr. Long video is " +
+      "expensive, so use start/end to watch one section when you already know roughly where to " +
+      "look, and ask a specific question rather than taking the default full description.",
+    inputSchema: {
+      source: z.string()
+        .describe("A video file path, a direct video URL, or a page link (YouTube, Instagram, TikTok…)."),
+      question: z.string().optional()
+        .describe("What to ask about the video. Omit for a full timestamped description + transcript."),
+      start: z.string().optional().describe("Start of the window to watch: '90', '1:30' or '1m30s'."),
+      end: z.string().optional().describe("End of the window to watch, same formats as start."),
+      fps: z.number().min(0.01).max(10).optional()
+        .describe("Frames sampled per second (default 1). Raise for fast action, lower for long talks."),
+      model: z.string().optional().describe(`Vision model (default ${DEFAULT_MODEL}).`),
+    },
+    annotations: { readOnlyHint: false, openWorldHint: true },
+  }, async ({ source, question, start, end, fps, model }) => {
+    try {
+      const startSeconds = start === undefined ? undefined : parseOffset(start);
+      const endSeconds = end === undefined ? undefined : parseOffset(end);
+      if (startSeconds !== undefined && endSeconds !== undefined && endSeconds <= startSeconds) {
+        return text(`end (${endSeconds}s) must come after start (${startSeconds}s)`, true);
+      }
+      const r = await watch(source, {
+        prompt: question, model, startSeconds, endSeconds, fps,
+        // stdio server: never let yt-dlp's chatter near stdout.
+        onProgress: (line) => console.error(line),
+      });
+      const s = r.source;
+      const header = [
+        s.title ?? source,
+        s.duration ? `${Math.round(s.duration)}s` : undefined,
+        s.kind === "youtube" ? "streamed by Gemini" : s.downloaded ? "downloaded with yt-dlp" : "local file",
+        r.model,
+      ].filter(Boolean).join(" · ");
+      return text(`${header}\n\n${r.text}`);
     } catch (e) {
       return text(e instanceof Error ? e.message : String(e), true);
     }

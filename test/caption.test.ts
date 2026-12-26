@@ -1,5 +1,4 @@
 import { expect, test, describe, beforeAll, afterEach } from "bun:test";
-import sharp from "sharp";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -18,6 +17,9 @@ const DIR = `${import.meta.dir}/fixtures/caption`;
 const KEYS = "test-key";
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
+const ONE_PIXEL_PNG = Uint8Array.fromBase64(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+);
 
 /** Stand in for the Gemini endpoint: one caption per call, in call order. */
 function mockModel(replies: string[] | ((n: number) => string | Error)) {
@@ -35,8 +37,7 @@ beforeAll(async () => {
   rmSync(DIR, { recursive: true, force: true });
   mkdirSync(DIR, { recursive: true });
   for (const name of ["b_second", "a_first", "c_third"]) {
-    await sharp({ create: { width: 8, height: 8, channels: 3, background: "#888888" } })
-      .png().toFile(`${DIR}/${name}.png`);
+    await Bun.write(`${DIR}/${name}.png`, ONE_PIXEL_PNG);
   }
   writeFileSync(`${DIR}/notes.md`, "not an image");
 });
