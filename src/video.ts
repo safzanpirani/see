@@ -94,6 +94,9 @@ export function trimVideoCache(limitBytes = VIDEO_CACHE_LIMIT, now = Date.now())
     total += size;
     if (now - usedAt < CACHE_IN_USE_MS) continue;
     if (total <= limitBytes && !name.endsWith(".part.mp4")) continue;
+    // Another `see` may have started on it since the directory was read.
+    const st = statSync(join(dir, name), { throwIfNoEntry: false });
+    if (st && st.ctimeMs !== usedAt) continue;
     rmSync(join(dir, name), { force: true });
     total -= size;
   }
@@ -207,6 +210,7 @@ async function fetchDirect(url: string, opts: ResolveOptions): Promise<VideoSour
   const path = join(dir, `direct-${stamp}${ext}`);
 
   let cached = true;
+  touchCached(path);   // before anything slow, so that no other `see` evicts it meanwhile
   if (!existsSync(path) || opts.refresh) {
     cached = false;
     opts.onProgress?.(`downloading ${name}`);
@@ -353,6 +357,8 @@ export async function downloadVideo(url: string, opts: ResolveOptions = {}): Pro
   if (!path || !existsSync(path)) {
     throw new VideoError(`yt-dlp reported '${path}' but nothing is there`);
   }
+  const downloadedAt = mtimeOf(path);
+  touchCached(path);   // a conversion may take minutes; no other `see` may evict its source
   const duration = Number(durationRaw);
   const ext = extname(path).toLowerCase();
   const resolved = GEMINI_VIDEO_MIME[ext]
@@ -360,7 +366,7 @@ export async function downloadVideo(url: string, opts: ResolveOptions = {}): Pro
     : await remux(path, opts);
   // A file older than this run is one --no-overwrites left alone: nothing was
   // actually fetched. More reliable than reading yt-dlp's wording.
-  const cached = mtimeOf(resolved) < startedAt;
+  const cached = (resolved === path ? downloadedAt : mtimeOf(resolved)) < startedAt;
   touchCached(resolved);
   return {
     kind: "file",

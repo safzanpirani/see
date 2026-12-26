@@ -138,6 +138,34 @@ describe("converting a container Gemini does not take", () => {
     expect(names()).toEqual([paths[0]!, paths[2]!].sort());
   });
 
+  test("another run that trims the cache leaves the download being converted alone", async () => {
+    const realFetch = globalThis.fetch;
+    let downloads = 0;
+    globalThis.fetch = (async () => { downloads++; return new Response("streamed film"); }) as unknown as typeof fetch;
+    const PRINTED = join(videoCacheDir(), "Site-1.mkv");
+    writeFileSync(join(root, "yt-dlp"), `#!/bin/sh\n[ -e "${PRINTED}" ] || printf 'extracted film' > "${PRINTED}"\n` +
+      `printf 'see:result\\t%s\\tFilm\\t1\\n' "${PRINTED}"\n`);
+    chmodSync(join(root, "yt-dlp"), 0o755);
+    try {
+      for (const [url, content] of [["https://cdn.example.com/film.mkv", "streamed film"], ["https://example.com/watch/1", "extracted film"]] as const) {
+        const first = await resolveVideo(url);
+        rmSync(first.path!);
+        await Bun.sleep(20);
+        const start = Date.now();
+        const again = await resolveVideo(url, {
+          // The other run comes along an hour after the download, when the conversion has just begun.
+          onProgress: (line) => { if (line.startsWith("remuxing")) trimVideoCache(0, start + 3_600_000); },
+        });
+        expect(readFileSync(again.path!, "utf8")).toBe(content);
+        expect(readdirSync(videoCacheDir()).filter((name) => name.endsWith(".mkv"))).toHaveLength(1);
+        rmSync(videoCacheDir(), { recursive: true });
+      }
+      expect(downloads).toBe(1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
   test("a failed conversion leaves nothing a later run could reuse", async () => {
     await converted(clip("c", "fine"));
     const c = clip("c", "broken");
