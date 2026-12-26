@@ -3,6 +3,10 @@
 /** The source could not be fetched, as opposed to fetched-but-undecodable. */
 export class SourceError extends Error {}
 
+/** Message text without what a URL may carry as a secret: its login, query and fragment. */
+export const redactUrls = (text: string) => text.replace(/https?:\/\/\S+/gi, (url) =>
+  url.replace(/^(https?:\/\/)[^/?#]*@/i, "$1").replace(/[?#].*$/, "?…"));
+
 /** Resolve a path, an http(s) URL, or stdin to bytes. */
 export async function readSource(src: string): Promise<Uint8Array> {
   if (src === "-") {

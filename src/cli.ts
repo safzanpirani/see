@@ -7,11 +7,11 @@
  *   see video <src|link> [q…]      watch a video, or a link yt-dlp can fetch
  *   see info <src>                 dimensions / format
  */
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { extname } from "node:path";
-import { probe, readSource } from "./image.ts";
+import { probe, readSource, redactUrls } from "./image.ts";
 import { ask, DEFAULT_MODEL, DEFAULT_PROMPT, DEFAULT_VIDEO_PROMPT, FALLBACK_MODEL, resolveKeys } from "./vlm.ts";
-import { looksLikeVideo, parseOffset } from "./video.ts";
+import { isHttpUrl, looksLikeVideo, parseOffset, VIDEO_EXTS } from "./video.ts";
 import { watch } from "./watch.ts";
 import { availableBackends, BACKENDS, ocrImage } from "./ocr.ts";
 import {
@@ -26,7 +26,7 @@ const A = {
   b: (s: string) => `\x1b[1m${s}\x1b[0m`,
 };
 function die(m: string): never {
-  console.error(A.r("✗ " + m));
+  console.error(A.r("✗ " + redactUrls(m)));
   process.exit(1);
 }
 
@@ -159,15 +159,32 @@ async function askVlm(
   return r.text;
 }
 
-/** Everything after the source is the question; an image named there would never be sent. */
-function questionFrom(args: string[]): string {
-  const next = args[0] ?? "";
-  const isUrl = /^https?:\/\/\S+$/i.test(next);
-  const ext = extname(isUrl ? next.replace(/[?#].*$/, "") : next).toLowerCase();
-  if (IMAGE_EXTS.includes(ext) && (isUrl || existsSync(next))) {
-    die(`unexpected image: ${next} (see reads one image per call)`);
+/** `.ts` next to a question is a TypeScript file far more often than a video. */
+const MEDIA_EXTS = [...IMAGE_EXTS, ...VIDEO_EXTS].filter((ext) => ext !== ".ts");
+
+/** True when one whole argument is something `see` could read: a URL, stdin, or an image or video file. */
+async function namesSource(arg: string): Promise<boolean> {
+  if (arg === "-" || /^https?:\/\/\S+$/i.test(arg)) return true;
+  try {
+    if (!statSync(arg).isFile()) return false;
+  } catch {
+    return false;   // no such file, or a question too long to be a file name
   }
-  return args.join(" ").trim() || DEFAULT_PROMPT;
+  if (MEDIA_EXTS.includes(extname(arg).toLowerCase())) return true;
+  return probe(await Bun.file(arg).slice(0, 65536).bytes()).then(() => true, () => false);
+}
+
+/** Never the URL itself: a signed one is a secret, wherever in it the signature is. */
+const argName = (arg: string) => isHttpUrl(arg) ? "a URL" : arg === "-" ? "- (stdin)" : arg;
+
+/** Everything after the source is the question; a second source in there would never be sent. */
+async function questionFrom(args: string[], kind: "image" | "video" = "image"): Promise<string> {
+  for (const arg of args) {
+    if (await namesSource(arg)) {
+      die(`unexpected second source: ${argName(arg)} (see reads one ${kind} per call; put the question in quotes if this is part of it)`);
+    }
+  }
+  return args.join(" ").trim();
 }
 
 async function main() {
@@ -183,6 +200,7 @@ async function main() {
 
   if (args[0] === "info") {
     const src = args[1] ?? die("info needs an image");
+    await questionFrom(args.slice(2));
     const meta = await probe(await readSource(src));
     console.log(`${A.b(src)}\n  ${meta.width}x${meta.height}  ${meta.format}`);
     return;
@@ -337,7 +355,7 @@ async function main() {
       : String(langRaw).split(",").map((l) => l.trim()).filter(Boolean);
     const images = args.filter((a) => !a.startsWith("-") || a === "-");
     const src = images[0] ?? die("ocr needs an image");
-    if (images.length > 1) die(`unexpected argument: ${images[1]} (see reads one image per call)`);
+    if (images.length > 1) die(`unexpected argument: ${argName(images[1]!)} (see reads one image per call)`);
     const r = await ocrImage(src, { backend, languages });
     const payload = json
       ? JSON.stringify({ source: src, backend: r.backend, ms: r.ms, lines: r.lines }, null, 2)
@@ -380,7 +398,7 @@ async function main() {
     const leftoverFlags = args.filter((a) => a.startsWith("-") && a !== "-");
     if (leftoverFlags.length) die(`unknown flag: ${leftoverFlags[0]}`);
     const src = args.shift() ?? die("video needs a file or a link");
-    const question = args.join(" ").trim() || undefined;
+    const question = await questionFrom(args, "video") || undefined;
 
     if (startSeconds !== undefined && endSeconds !== undefined && endSeconds <= startSeconds) {
       die(`--end (${endSeconds}s) must come after --start (${startSeconds}s)`);
@@ -399,7 +417,7 @@ async function main() {
           if (p - lastPct < 10 && p < 100) return;
           lastPct = p;
         }
-        console.error(A.d("· " + line));
+        console.error(A.d("· " + redactUrls(line)));
       },
       onAttempt: ({ index, total, model: m }) => {
         if (!quiet && index > 0) console.error(A.y(`… key ${index + 1}/${total} (${m})`));
@@ -436,7 +454,7 @@ async function main() {
   if (args[0] === "ask") {
     args.shift();
     const src = args.shift() ?? die("ask needs an image");
-    const question = questionFrom(args);
+    const question = await questionFrom(args) || DEFAULT_PROMPT;
     const answer = await askVlm(src, question, { model, key, quiet });
     const payload = json ? JSON.stringify({ source: src, question, answer }, null, 2) : answer;
     if (out && out !== true) await Bun.write(String(out), payload + "\n");
@@ -447,7 +465,7 @@ async function main() {
   const leftover = args.filter((a) => a.startsWith("-") && a !== "-");
   if (leftover.length) die(`unknown flag: ${leftover[0]}`);
   const src = args.shift() ?? die("need an image path, URL, or - for stdin");
-  const question = questionFrom(args);
+  const question = await questionFrom(args) || DEFAULT_PROMPT;
   const answer = await askVlm(src, question, { model, key, quiet });
   const payload = json ? JSON.stringify({ source: src, question, answer }, null, 2) : answer;
   if (out && out !== true) await Bun.write(String(out), payload + "\n");

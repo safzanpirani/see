@@ -1,5 +1,5 @@
 import { expect, test, describe, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ask, DEFAULT_MODEL, FALLBACK_MODEL, resolveKeys, sniffMime } from "../src/vlm.ts";
@@ -155,6 +155,10 @@ describe("one image per call", () => {
   test("CLI: a second image is refused instead of joining the question", () => {
     const dir = mkdtempSync(join(tmpdir(), "see-ask-"));
     for (const n of ["before", "after"]) writeFileSync(join(dir, `${n}.png`), "x");
+    writeFileSync(join(dir, "screenshot"), Uint8Array.fromBase64(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="));
+    for (const n of ["notes.md", "app.ts", "red"]) writeFileSync(join(dir, n), "import x from 'y'");
+    mkdirSync(join(dir, "src"));
     // No key is reachable, so a call that gets past the arguments still stops before the network.
     const see = (...args: string[]) => Bun.spawnSync(
       [process.execPath, join(import.meta.dir, "../src/cli.ts"), ...args],
@@ -163,8 +167,41 @@ describe("one image per call", () => {
     const refusal = "see reads one image per call";
     expect(see("ask", "before.png", "after.png", "what changed?")).toContain(refusal);
     expect(see("ask", "before.png", "https://example.com/after.png?v=2")).toContain(refusal);
-    expect(see("ask", "before.png", "is this the same as after.png")).not.toContain(refusal);
+    for (const args of [
+      ["ask", "before.png", "-"], ["before.png", "-"], ["before.png", "what changed?", "-"],
+      ["before.png", "https://cdn.example.com/render/42"], ["before.png", "compare", "after.png"],
+      ["before.png", "compare", "with", "https://cdn.example.com/render/42", "please"],
+      ["before.png", "screenshot"], ["-", "after.png"], ["info", "before.png", "after.png"],
+      ["ocr", "before.png", "after.png"], ["https://example.com/a.png", "after.png"],
+    ]) expect(see(...args)).toContain(refusal);
+    expect(see("video", "clip.mp4", "https://youtu.be/dQw4w9WgXcQ")).toContain("see reads one video per call");
+    for (const question of [
+      ["is this the same as after.png"], ["is this https://example.com/after.png ?"], ["what", "is", "red", "here"],
+      ["describe - briefly"], ["does", "it", "match", "app.ts", "in", "src"], ["what do notes.md say?"], [],
+      ["why ".repeat(2000)], ["before.png/after.png"], ["first line\nsecond line"],
+    ]) expect(see("ask", "before.png", ...question)).toMatch(/no API key/i);
     expect(see("ask", "before.png", "missing.png", "is what the title says?")).not.toContain(refusal);
+    rmSync(dir, { recursive: true });
+  });
+
+  test("CLI: the secrets of a URL never reach stderr", () => {
+    const dir = mkdtempSync(join(tmpdir(), "see-url-"));
+    writeFileSync(join(dir, "a.png"), "x");
+    const see = (...args: string[]) => Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "../src/cli.ts"), ...args],
+      { cwd: dir, env: { PATH: dir, HOME: dir, XDG_CONFIG_HOME: dir, XDG_CACHE_HOME: dir } },
+    ).stderr.toString();
+    // Nothing listens on port 9, and PATH has no yt-dlp.
+    const signed = (name: string) => `http://user:TOPSECRET@127.0.0.1:9/${name}?token=TOPSECRET#TOPSECRET`;
+    for (const args of [
+      ["a.png", signed("b.png")], ["ask", "a.png", "compare", signed("b")], ["ocr", "a.png", signed("b.png")],
+      ["info", "a.png", signed("b.png")], ["video", "a.mp4", signed("b.mp4")], ["a.png", "http://127.0.0.1:9/TOPSECRET/b.png"],
+      ["info", signed("b.png")], ["video", signed("b.mp4")], ["ocr", signed("b.png")],
+    ]) {
+      const stderr = see(...args);
+      expect(stderr).toContain("✗");
+      expect(stderr).not.toContain("TOPSECRET");
+    }
     rmSync(dir, { recursive: true });
   });
 });

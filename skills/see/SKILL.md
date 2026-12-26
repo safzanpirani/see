@@ -21,7 +21,8 @@ Full flags: `see --help`. MCP tools mirror it: `see_ocr`, `see_ask`, `see_video`
 `see ocr` is local, free and sub-second (Vision on macOS, Windows.Media.Ocr on Windows,
 Tesseract on Linux) — try it first for plain text. `see ask` costs an API call and is the
 only thing that understands what it is looking at; it needs no setup, and a "no API key"
-error means `~/.config/see/key` is missing. Both take one image per call.
+error means `~/.config/see/key` is missing. Both take one image per call
+and refuse a second path or URL after it, so quote the question.
 
 ## Do not
 
