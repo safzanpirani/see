@@ -88,6 +88,20 @@ export function captionPrompt(opts: { trigger?: string; extra?: string } = {}): 
   ].filter(Boolean).join("\n");
 }
 
+/**
+ * Put the trigger token in front of a caption. The brief only asks the model to
+ * do it, and a custom brief (`--prompt-file`) does not even ask, so the token is
+ * enforced here: a caption without it teaches the model nothing about the subject.
+ */
+export function withTrigger(caption: string, trigger?: string): string {
+  const token = trigger?.trim();
+  if (!token) return caption;
+  if (caption.slice(0, token.length).toLowerCase() !== token.toLowerCase()) return `${token}, ${caption}`;
+  const rest = caption.slice(token.length);
+  // "kij00nx" starts with "kij00n" but is another word.
+  return /^[\p{L}\p{N}_]/u.test(rest) ? `${token}, ${caption}` : token + rest;
+}
+
 /** Shot-type vocabulary, ordered most specific first so "full body" wins over "body". */
 const SHOT_TYPES = [
   "close-up", "closeup", "portrait", "upper body", "cowboy shot",
@@ -114,11 +128,21 @@ export function shotTypeHistogram(captions: Record<string, string>): Record<stri
 export function collectTargets(inputs: string[]): Target[] {
   const out: Target[] = [];
   const seen = new Set<string>();
+  const byStem = new Map<string, string>();
   const push = (path: string, stem?: string) => {
     const abs = resolve(path);
     if (seen.has(abs)) return;
     seen.add(abs);
-    out.push({ stem: stem ?? basename(abs, extname(abs)), path: abs });
+    const key = stem ?? basename(abs, extname(abs));
+    // Captions are stored by this name: the second image would overwrite the
+    // first one's caption, and a resumed run would give both the same text.
+    const other = byStem.get(key);
+    if (other) {
+      throw new Error(`${other} and ${abs} share the name "${key}"; ` +
+        "caption them in separate runs with their own --out, or rename one");
+    }
+    byStem.set(key, abs);
+    out.push({ stem: key, path: abs });
   };
 
   for (const input of inputs) {
@@ -170,7 +194,10 @@ export async function captionAll(targets: Target[], opts: CaptionOptions = {}): 
       const started = Date.now();
 
       if (opts.existing && target.stem in opts.existing) {
-        const rec: CaptionRecord = { ...target, caption: opts.existing[target.stem], ms: 0, skipped: true };
+        // An earlier run may have been made without the trigger.
+        const caption = withTrigger(opts.existing[target.stem]!, opts.trigger);
+        captions[target.stem] = caption;
+        const rec: CaptionRecord = { ...target, caption, ms: 0, skipped: true };
         records.push(rec);
         await opts.onResult?.(rec, ++done, total);
         continue;
@@ -181,8 +208,9 @@ export async function captionAll(targets: Target[], opts: CaptionOptions = {}): 
         try {
           const bytes = await readSource(target.path);
           const r = await ask(bytes, { prompt, model: opts.model, keys: opts.keys });
-          const caption = tidy(r.text);
-          if (!caption) throw new Error("model returned an empty caption");
+          const text = tidy(r.text);
+          if (!text) throw new Error("model returned an empty caption");
+          const caption = withTrigger(text, opts.trigger);
           captions[target.stem] = caption;
           rec = { ...target, caption, ms: Date.now() - started };
           break;

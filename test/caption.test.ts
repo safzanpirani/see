@@ -1,8 +1,10 @@
 import { expect, test, describe, beforeAll, afterEach } from "bun:test";
 import sharp from "sharp";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  captionAll, captionPrompt, collectTargets, shotTypeHistogram, tidy,
+  captionAll, captionPrompt, collectTargets, shotTypeHistogram, tidy, withTrigger,
 } from "../src/caption.ts";
 import { resolveKeys } from "../src/vlm.ts";
 
@@ -45,6 +47,14 @@ describe("collectTargets", () => {
 
   test("de-duplicates a file also covered by a directory", () => {
     expect(collectTargets([DIR, `${DIR}/a_first.png`]).length).toBe(3);
+  });
+
+  test("refuses two images that would share one caption key", () => {
+    const [x, y] = [mkdtempSync(join(tmpdir(), "see-x-")), mkdtempSync(join(tmpdir(), "see-y-"))];
+    writeFileSync(join(x, "001.png"), "x");
+    writeFileSync(join(y, "001.png"), "y");
+    expect(() => collectTargets([x, y])).toThrow(/share the name "001"/);
+    expect(collectTargets([x]).length).toBe(1);
   });
 
   test("accepts a targets JSON in either shape, keeping its stems", () => {
@@ -155,6 +165,44 @@ describe("captionAll", () => {
       onResult: (_r, done, total) => { seen.push(done); expect(total).toBe(3); },
     });
     expect(seen.sort()).toEqual([1, 2, 3]);
+  });
+});
+
+describe("the trigger token", () => {
+  test("is put in front when the model leaves it out, also with a custom brief", async () => {
+    mockModel(["wearing a red coat, portrait in a hall"]);
+    const run = await captionAll([{ stem: "solo", path: `${DIR}/a_first.png` }], {
+      trigger: "kij00n", prompt: "Describe the clothes.", keys: KEYS,
+    });
+    expect(run.captions.solo).toBe("kij00n, wearing a red coat, portrait in a hall");
+  });
+
+  test("is not doubled, and gets its own spelling back", () => {
+    expect(withTrigger("kij00n, in a park", "kij00n")).toBe("kij00n, in a park");
+    expect(withTrigger("Kij00n in a park", "kij00n ")).toBe("kij00n in a park");
+    expect(withTrigger("kij00nx in a park", "kij00n")).toBe("kij00n, kij00nx in a park");
+    expect(withTrigger("in a park", undefined)).toBe("in a park");
+  });
+
+  test("CLI: resumed captions get it in the .txt files, and the counts cover this folder only", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "see-caption-"));
+    for (const n of ["p1", "p2"]) writeFileSync(join(dir, `${n}.png`), "x");
+    const out = join(dir, "captions.json");
+    // Every image is already captioned, so the run needs no model.
+    writeFileSync(out, JSON.stringify({
+      p1: "in a park, full body", p2: "kij00n, in a hall, full body",
+      other1: "close-up", other2: "close-up", other3: "close-up",
+    }));
+    const p = Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/cli.ts"),
+      "caption", dir, "--trigger", "kij00n", "--txt", "--out", out, "-q"]);
+    const text = p.stdout.toString();
+    expect(readFileSync(join(dir, "p1.txt"), "utf8")).toBe("kij00n, in a park, full body\n");
+    expect(readFileSync(join(dir, "p2.txt"), "utf8")).toBe("kij00n, in a hall, full body\n");
+    expect(text).toContain("CAPTIONS_WRITTEN 2\n");
+    expect(text).toContain("full body 2");
+    expect(text).not.toContain("close-up");
+    expect(JSON.parse(readFileSync(out, "utf8")).other1).toBe("close-up");
+    rmSync(dir, { recursive: true });
   });
 });
 

@@ -218,10 +218,7 @@ async function main() {
 
   if (args[0] === "caption") {
     args.shift();
-    const outPath = (() => {
-      const v = pullVal(args, ["--out", "-o"]);
-      return v === undefined || v === true ? "captions.json" : String(v);
-    })();
+    const outPath = out === undefined || out === true ? "captions.json" : out;
     const triggerRaw = pullVal(args, ["--trigger"]);
     const trigger = triggerRaw === undefined || triggerRaw === true ? undefined : String(triggerRaw);
     const extraRaw = pullVal(args, ["--extra"]);
@@ -303,10 +300,12 @@ async function main() {
       }
     }
 
-    const histogram = shotTypeHistogram(run.captions);
+    // The output file may also hold captions of other folders; report on this run's images only.
+    const mine = run.records.filter((r) => r.caption);
+    const histogram = shotTypeHistogram(Object.fromEntries(mine.map((r) => [r.stem, r.caption!])));
     if (json) {
       console.log(JSON.stringify({
-        out: outPath, total: targets.length, captioned: Object.keys(run.captions).length,
+        out: outPath, total: targets.length, captioned: mine.length,
         skipped: run.skipped, failed: run.failed.map((f) => ({ stem: f.stem, error: f.error })),
         shotTypes: histogram, ms: run.ms,
       }, null, 2));
@@ -325,7 +324,7 @@ async function main() {
       }
     }
     // Sentinel for scripted/backgrounded runs to grep: `CAPTIONS_WRITTEN [0-9]+`.
-    console.log(`CAPTIONS_WRITTEN ${Object.keys(run.captions).length}`);
+    console.log(`CAPTIONS_WRITTEN ${mine.length}`);
     if (run.failed.length) process.exitCode = 1;
     return;
   }
