@@ -1,5 +1,5 @@
 import { expect, test, describe, afterEach } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ask, DEFAULT_MODEL, FALLBACK_MODEL, resolveKeys, sniffMime } from "../src/vlm.ts";
@@ -197,11 +197,22 @@ describe("one image per call", () => {
       ["a.png", signed("b.png")], ["ask", "a.png", "compare", signed("b")], ["ocr", "a.png", signed("b.png")],
       ["info", "a.png", signed("b.png")], ["video", "a.mp4", signed("b.mp4")], ["a.png", "http://127.0.0.1:9/TOPSECRET/b.png"],
       ["info", signed("b.png")], ["video", signed("b.mp4")], ["ocr", signed("b.png")],
+      ["info", "http://127.0.0.1:9/TOPSECRET/b.png"], ["video", "http://127.0.0.1:9/TOPSECRET/b.mp4"],
+      ["video", "http://127.0.0.1:9/v/TOPSECRET.mp4"], ["video", "http://127.0.0.1:9/TOPSECRET"],
     ]) {
       const stderr = see(...args);
       expect(stderr).toContain("✗");
       expect(stderr).not.toContain("TOPSECRET");
     }
+    // yt-dlp takes the last part of an unknown link for the name of the video.
+    writeFileSync(join(dir, "yt-dlp"), '#!/bin/sh\nfor url; do :; done\necho "[generic] Extracting URL: $url"\n' +
+      'echo "[generic] ${url##*/}: Downloading webpage"\necho "ERROR: [generic] ${url##*/}: Unsupported URL: $url" >&2\nexit 1\n');
+    chmodSync(join(dir, "yt-dlp"), 0o755);
+    symlinkSync("/usr/bin/which", join(dir, "which"));
+    const extracted = see("video", "http://127.0.0.1:9/private/TOPSECRET");
+    expect(extracted).toContain("[generic] …: Downloading webpage");
+    expect(extracted).toContain("Unsupported URL: http://127.0.0.1:9/…");
+    expect(extracted).not.toContain("TOPSECRET");
     rmSync(dir, { recursive: true });
   });
 });

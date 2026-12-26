@@ -26,7 +26,7 @@ const A = {
   b: (s: string) => `\x1b[1m${s}\x1b[0m`,
 };
 function die(m: string): never {
-  console.error(A.r("✗ " + redactUrls(m)));
+  console.error(A.r("✗ " + redactUrls(m, process.argv)));
   process.exit(1);
 }
 
@@ -413,7 +413,7 @@ async function main() {
           if (p - lastPct < 10 && p < 100) return;
           lastPct = p;
         }
-        console.error(A.d("· " + redactUrls(line)));
+        console.error(A.d("· " + redactUrls(line, process.argv)));
       },
       onAttempt: ({ index, total, model: m }) => {
         if (!quiet && index > 0) console.error(A.y(`… key ${index + 1}/${total} (${m})`));

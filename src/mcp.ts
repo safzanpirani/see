@@ -23,7 +23,8 @@ import type { BackendName } from "./ocr.ts";
 const text = (t: string, isError = false) =>
   ({ content: [{ type: "text" as const, text: t || "(no output)" }], isError });
 
-const failure = (e: unknown) => text(redactUrls(e instanceof Error ? e.message : String(e)), true);
+const failure = (e: unknown, source = "") =>
+  text(redactUrls(e instanceof Error ? e.message : String(e), [source]), true);
 
 export function buildServer(): McpServer {
   const server = new McpServer({ name: "see", version: "0.1.0" });
@@ -41,7 +42,7 @@ export function buildServer(): McpServer {
       return text(`${source}\n  ${m.width}x${m.height}  ${m.format}` +
         `\n  aspect ${(m.width / (m.height || 1)).toFixed(2)}`);
     } catch (e) {
-      return failure(e);
+      return failure(e, source);
     }
   });
 
@@ -74,7 +75,7 @@ export function buildServer(): McpServer {
       }
       return text(`${r.backend} · ${r.lines.length} lines · ${r.ms}ms\n\n${r.text}`);
     } catch (e) {
-      return failure(e);
+      return failure(e, source);
     }
   });
 
@@ -176,7 +177,7 @@ export function buildServer(): McpServer {
       const r = await ask(bytes, { prompt: question ?? DEFAULT_PROMPT, model });
       return text(r.text);
     } catch (e) {
-      return failure(e);
+      return failure(e, source);
     }
   });
 
@@ -212,7 +213,7 @@ export function buildServer(): McpServer {
       const r = await watch(source, {
         prompt: question, model, startSeconds, endSeconds, fps,
         // stdio server: never let yt-dlp's chatter near stdout.
-        onProgress: (line) => console.error(redactUrls(line)),
+        onProgress: (line) => console.error(redactUrls(line, [source])),
       });
       const s = r.source;
       const header = [
@@ -223,7 +224,7 @@ export function buildServer(): McpServer {
       ].filter(Boolean).join(" · ");
       return text(`${header}\n\n${r.text}`);
     } catch (e) {
-      return failure(e);
+      return failure(e, source);
     }
   });
 
