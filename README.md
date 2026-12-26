@@ -47,7 +47,9 @@ see caption ./dataset                    # run it again — only new images cost
   caption, not the run; adding images later costs only the additions.
   `<out>.sources.json` records which image each caption belongs to: a changed
   image is captioned again, and a same-named image from another folder stops the
-  run, so give each set its own `--out`.
+  run, so give each set its own `--out`. Captions without such a record, from a
+  hand-made file or an older version, stop the run too: pass `--adopt` once if
+  they describe these images.
 - **Failures are isolated.** A broken file is reported and left out of the JSON;
   re-running retries exactly those. Rate limits get exponential backoff, and the
   key chain rotates as usual.
@@ -188,6 +190,7 @@ caption
       --trigger TOK    LoRA trigger token to prefix every caption
       --txt            also write <stem>.txt beside each image
       --no-resume      re-caption stems already in --out
+      --adopt          keep captions in --out that no earlier run tied to an image
       --concurrency N  images in flight (default 4)
       --prompt-file F  replace the built-in brief · --extra TEXT appends to it
       --dry-run        list the work and print the brief, call nothing

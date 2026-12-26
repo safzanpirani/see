@@ -186,11 +186,12 @@ const hashOf = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 /**
  * Check the captions in `out` against the images about to be captioned. A
  * caption whose image has changed is removed from `existing`, so it is made
- * again; one that belongs to a same-named image elsewhere is an error. Captions
- * without a recorded image (an older or hand-made file) are taken as they are.
+ * again; one that belongs to a same-named image elsewhere is an error. So is one
+ * without a recorded image (an older or hand-made file), unless `adopt` says
+ * that these captions describe these images.
  */
 export async function matchSources(
-  targets: Target[], existing: Record<string, string>, out: string,
+  targets: Target[], existing: Record<string, string>, out: string, adopt = false,
 ): Promise<Sources> {
   const file = sourcesPath(out);
   let sources: Sources = {};
@@ -200,6 +201,12 @@ export async function matchSources(
     } catch {
       throw new Error(`${file} exists but is not valid JSON — move it aside`);
     }
+  }
+  const unknown = targets.filter(({ stem }) => stem in existing && !sources[stem]).map(({ stem }) => stem);
+  if (unknown.length && !adopt) {
+    throw new Error(`no record of the image behind ${unknown.length} caption(s) in ${out} ` +
+      `(${unknown.slice(0, 3).join(", ")}${unknown.length > 3 ? ", …" : ""}): ` +
+      "pass --adopt (MCP: adopt) if they describe these images, or use another --out to caption them anew");
   }
   for (const { stem, path } of targets) {
     if (!(stem in existing)) continue;

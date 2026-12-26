@@ -44,6 +44,7 @@ caption flags
       --trigger TOK      LoRA trigger token to prefix every caption with
       --txt              also write <stem>.txt beside each image (kohya/diffusers)
       --resume           skip stems already present in --out (default; --no-resume to redo)
+      --adopt            keep captions in --out that no earlier run tied to an image
       --concurrency N    images in flight (default 4)
       --prompt-file F    replace the built-in caption brief
       --extra TEXT       append context to the brief (era, wardrobe, character notes)
@@ -224,6 +225,7 @@ async function main() {
     const promptFile = pullVal(args, ["--prompt-file"]);
     const wantTxt = pullFlag(args, "--txt");
     const noResume = pullFlag(args, "--no-resume");
+    const adopt = pullFlag(args, "--adopt");
     pullFlag(args, "--resume");   // the default; accepted for explicitness
     const dryRun = pullFlag(args, "--dry-run");
     const concurrency = num(pullVal(args, ["--concurrency", "-j"]), "--concurrency", 4, 1);
@@ -250,7 +252,7 @@ async function main() {
         die(`${outPath} exists but is not valid JSON — move it aside or pass --no-resume`);
       }
     }
-    const sources: Sources = existing ? await matchSources(targets, existing, outPath) : {};
+    const sources: Sources = existing ? await matchSources(targets, existing, outPath, adopt) : {};
     const todo = targets.filter((t) => !(existing && t.stem in existing));
 
     if (dryRun) {

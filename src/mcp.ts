@@ -108,17 +108,19 @@ export function buildServer(): McpServer {
       extra: z.string().optional().describe("Extra context appended to the brief (era, wardrobe, notes)."),
       prompt: z.string().optional().describe("Replace the built-in caption brief entirely."),
       concurrency: z.number().int().min(1).max(16).optional().describe("Images in flight (default 4)."),
+      adopt: z.boolean().optional()
+        .describe("Keep captions in `out` that no earlier run tied to an image, such as hand-made ones."),
       txt: z.boolean().optional().describe("Also write <stem>.txt beside each image (kohya/diffusers)."),
     },
     annotations: { readOnlyHint: false, openWorldHint: true },
-  }, async ({ inputs, out, trigger, extra, prompt, concurrency, txt }) => {
+  }, async ({ inputs, out, trigger, extra, prompt, concurrency, adopt, txt }) => {
     try {
       const targets = collectTargets(inputs);
       if (!targets.length) return text(`no images found in: ${inputs.join(", ")}`, true);
       const existing = await Bun.file(out).exists()
         ? await Bun.file(out).json() as Record<string, string>
         : undefined;
-      const sources: Sources = existing ? await matchSources(targets, existing, out) : {};
+      const sources: Sources = existing ? await matchSources(targets, existing, out, adopt) : {};
       const acc: Record<string, string> = { ...(existing ?? {}) };
       const flush = async () => {
         await Bun.write(out, JSON.stringify(

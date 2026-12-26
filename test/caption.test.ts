@@ -204,7 +204,7 @@ describe("the trigger token", () => {
       other1: "close-up", other2: "close-up", other3: "close-up",
     }));
     const p = Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/cli.ts"),
-      "caption", dir, "--trigger", "kij00n", "--txt", "--out", out, "-q"]);
+      "caption", dir, "--trigger", "kij00n", "--txt", "--adopt", "--out", out, "-q"]);
     const text = p.stdout.toString();
     expect(readFileSync(join(dir, "p1.txt"), "utf8")).toBe("kij00n, in a park, full body\n");
     expect(readFileSync(join(dir, "p2.txt"), "utf8")).toBe("kij00n, in a hall, full body\n");
@@ -232,7 +232,7 @@ describe("a stored caption belongs to one image", () => {
         "caption", join(root, set), "--out", out, "-q", ...flags]);
       return { code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
     };
-    expect(caption("setA").code).toBe(0);
+    expect(caption("setA", "--adopt").code).toBe(0);
     return { root, out, caption };
   }
 
@@ -244,6 +244,28 @@ describe("a stored caption belongs to one image", () => {
     expect(existsSync(join(root, "setB/001.txt"))).toBe(false);
     expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({ "001": "caption of setA" });
     expect(caption("setA").stdout).toContain("CAPTIONS_WRITTEN 1\n");
+    rmSync(root, { recursive: true });
+  });
+
+  test("CLI: a caption without a recorded image is refused until it is adopted", () => {
+    const { root, out, caption } = twoSets();
+    rmSync(`${out}.sources.json`);
+    for (const flags of [["--txt"], ["--dry-run"]]) {
+      const r = caption("setB", ...flags);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toMatch(/^.*no record of the image behind 1 caption\(s\).*\(001\).*--adopt.*\n$/);
+    }
+    expect(existsSync(join(root, "setB/001.txt"))).toBe(false);
+    expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({ "001": "caption of setA" });
+    writeFileSync(join(root, "setA/002.png"), "new");
+    renameSync(join(root, "setA/001.png"), join(root, "setA/000.png"));
+    expect(caption("setA", "--dry-run").stdout).toContain("2 image(s), 2 to caption");
+    renameSync(join(root, "setA/000.png"), join(root, "setA/001.png"));
+    rmSync(join(root, "setA/002.png"));
+    expect(caption("setA", "--adopt", "--txt").code).toBe(0);
+    expect(readFileSync(join(root, "setA/001.txt"), "utf8")).toBe("caption of setA\n");
+    expect(caption("setA").code).toBe(0);
+    expect(caption("setB", "--adopt").stderr).toContain('share the name "001"');
     rmSync(root, { recursive: true });
   });
 
@@ -259,6 +281,7 @@ describe("a stored caption belongs to one image", () => {
 
   test("MCP: fresh captions are tied to their image too", async () => {
     const { root } = twoSets();
+    writeFileSync(join(root, "old.json"), JSON.stringify({ "001": "nobody knows" }));
     const calls = mockModel(["first, portrait in a hall", "second, portrait in a hall"]);
     const [near, far] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "test", version: "0" });
@@ -272,6 +295,9 @@ describe("a stored caption belongs to one image", () => {
     try {
       expect((await caption("setA")).isError).toBe(false);
       expect((await caption("setB")).isError).toBe(true);
+      expect((await client.callTool({
+        name: "see_caption", arguments: { inputs: [join(root, "setB")], out: join(root, "old.json") },
+      })).isError).toBe(true);
       expect(calls()).toBe(1);
       writeFileSync(join(root, "setA/001.png"), "another picture");
       expect((await caption("setA")).isError).toBe(false);
