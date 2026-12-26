@@ -1,11 +1,14 @@
 import { expect, test, describe, beforeAll, afterEach } from "bun:test";
 import sharp from "sharp";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   captionAll, captionPrompt, collectTargets, shotTypeHistogram, tidy, withTrigger,
 } from "../src/caption.ts";
+import { buildServer } from "../src/mcp.ts";
 import { resolveKeys } from "../src/vlm.ts";
 
 const DIR = `${import.meta.dir}/fixtures/caption`;
@@ -203,6 +206,77 @@ describe("the trigger token", () => {
     expect(text).not.toContain("close-up");
     expect(JSON.parse(readFileSync(out, "utf8")).other1).toBe("close-up");
     rmSync(dir, { recursive: true });
+  });
+});
+
+describe("a stored caption belongs to one image", () => {
+  /** Two sets with a same-named image, and one output file; setA/001 is captioned. */
+  function twoSets() {
+    const root = mkdtempSync(join(tmpdir(), "see-sets-"));
+    for (const set of ["setA", "setB"]) {
+      mkdirSync(join(root, set));
+      writeFileSync(join(root, set, "001.png"), `picture of ${set}`);
+    }
+    const out = join(root, "captions.json");
+    writeFileSync(out, JSON.stringify({ "001": "caption of setA" }));
+    // Every image is already captioned, so no run here needs a model.
+    const caption = (set: string, ...flags: string[]) => {
+      const p = Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/cli.ts"),
+        "caption", join(root, set), "--out", out, "-q", ...flags]);
+      return { code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
+    };
+    expect(caption("setA").code).toBe(0);
+    return { root, out, caption };
+  }
+
+  test("CLI: a same-named image of another folder is refused, not given that caption", () => {
+    const { root, out, caption } = twoSets();
+    const r = caption("setB", "--txt");
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('share the name "001"');
+    expect(existsSync(join(root, "setB/001.txt"))).toBe(false);
+    expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({ "001": "caption of setA" });
+    expect(caption("setA").stdout).toContain("CAPTIONS_WRITTEN 1\n");
+    rmSync(root, { recursive: true });
+  });
+
+  test("CLI: a replaced image is captioned again, a moved one is not", () => {
+    const { root, caption } = twoSets();
+    renameSync(join(root, "setA"), join(root, "moved"));
+    expect(caption("moved").code).toBe(0);
+    expect(caption("moved", "--dry-run").stdout).toContain("1 image(s), 0 to caption");
+    writeFileSync(join(root, "moved/001.png"), "another picture");
+    expect(caption("moved", "--dry-run").stdout).toContain("1 image(s), 1 to caption");
+    rmSync(root, { recursive: true });
+  });
+
+  test("MCP: fresh captions are tied to their image too", async () => {
+    const { root } = twoSets();
+    const calls = mockModel(["first, portrait in a hall", "second, portrait in a hall"]);
+    const [near, far] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "0" });
+    const server = buildServer();
+    await Promise.all([server.connect(far), client.connect(near)]);
+    const caption = (set: string) => client.callTool({
+      name: "see_caption", arguments: { inputs: [join(root, set)], out: join(root, "fresh.json") },
+    });
+    const before = process.env.SEE_API_KEYS;
+    process.env.SEE_API_KEYS = KEYS;
+    try {
+      expect((await caption("setA")).isError).toBe(false);
+      expect((await caption("setB")).isError).toBe(true);
+      expect(calls()).toBe(1);
+      writeFileSync(join(root, "setA/001.png"), "another picture");
+      expect((await caption("setA")).isError).toBe(false);
+      expect(calls()).toBe(2);
+      expect(JSON.parse(readFileSync(join(root, "fresh.json"), "utf8")))
+        .toEqual({ "001": "second, portrait in a hall" });
+    } finally {
+      if (before === undefined) delete process.env.SEE_API_KEYS;
+      else process.env.SEE_API_KEYS = before;
+      await client.close();
+      rmSync(root, { recursive: true });
+    }
   });
 });
 

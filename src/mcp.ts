@@ -18,7 +18,8 @@ import { probe, readSource } from "./image.ts";
 import { RAMP_NAMES } from "./render.ts";
 import { ask, DEFAULT_MODEL, DEFAULT_PROMPT } from "./vlm.ts";
 import { availableBackends, BACKENDS, ocrImage } from "./ocr.ts";
-import { captionAll, collectTargets, shotTypeHistogram } from "./caption.ts";
+import { captionAll, collectTargets, matchSources, saveSources, shotTypeHistogram } from "./caption.ts";
+import type { Sources } from "./caption.ts";
 import type { BackendName } from "./ocr.ts";
 
 const text = (t: string, isError = false) =>
@@ -178,13 +179,21 @@ export function buildServer(): McpServer {
       const existing = await Bun.file(out).exists()
         ? await Bun.file(out).json() as Record<string, string>
         : undefined;
+      const sources: Sources = existing ? await matchSources(targets, existing, out) : {};
       const acc: Record<string, string> = { ...(existing ?? {}) };
-      const flush = async () => Bun.write(out, JSON.stringify(
-        Object.fromEntries(Object.keys(acc).sort().map((k) => [k, acc[k]!])), null, 2) + "\n");
+      const flush = async () => {
+        await Bun.write(out, JSON.stringify(
+          Object.fromEntries(Object.keys(acc).sort().map((k) => [k, acc[k]!])), null, 2) + "\n");
+        saveSources(out, sources);
+      };
       const run = await captionAll(targets, {
         trigger, extra, prompt, existing, concurrency,
         onResult: async (r) => {
-          if (r.caption && !r.skipped) { acc[r.stem] = r.caption; await flush(); }
+          if (r.caption && !r.skipped) {
+            acc[r.stem] = r.caption;
+            sources[r.stem] = { path: r.path, sha256: r.sha256! };
+            await flush();
+          }
         },
       });
       Object.assign(acc, run.captions);

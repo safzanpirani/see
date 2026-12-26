@@ -49,7 +49,8 @@ Past a handful of images, never caption inline and never hand it back to the use
 
 - **It resumes.** Stems already in `--out` are skipped and the file is flushed after every
   image, so a crash or a later batch costs only the missing captions. Re-running the same
-  command is also how you retry failures.
+  command is also how you retry failures. Give each folder its own `--out`: a same-named
+  image from another folder stops the run.
 - **Report the shot-type histogram it prints.** Under ~20 full-body/wide frames, full-body
   identity does not train — say so before anyone spends a GPU hour.
 - **The brief omits face/hair/build/age/ethnicity on purpose.** Those are constant across a

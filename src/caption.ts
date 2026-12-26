@@ -4,10 +4,11 @@
  *
  * Everything here assumes the run will be interrupted at some point: results
  * are flushed after every image, and `resume` skips stems that already have a
- * caption. Re-running the same command after a crash, a rate limit, or a batch
+ * caption of the same picture. Re-running the same command after a crash, a rate limit, or a batch
  * of new images costs only the missing ones.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { ask, KeysFailedError } from "./vlm.ts";
 import { readSource } from "./image.ts";
@@ -45,6 +46,8 @@ export interface CaptionRecord {
   path: string;
   caption?: string;
   error?: string;
+  /** Hash of the image bytes a fresh caption was made from. */
+  sha256?: string;
   ms: number;
   /** True when the stem was already captioned and we skipped the call. */
   skipped?: boolean;
@@ -124,6 +127,10 @@ export function shotTypeHistogram(captions: Record<string, string>): Record<stri
   return counts;
 }
 
+const nameClash = (a: string, b: string, stem: string) =>
+  new Error(`${a} and ${b} share the name "${stem}"; ` +
+    "caption them in separate runs with their own --out, or rename one");
+
 /** Expand files, directories and a targets JSON into a de-duplicated target list. */
 export function collectTargets(inputs: string[]): Target[] {
   const out: Target[] = [];
@@ -137,10 +144,7 @@ export function collectTargets(inputs: string[]): Target[] {
     // Captions are stored by this name: the second image would overwrite the
     // first one's caption, and a resumed run would give both the same text.
     const other = byStem.get(key);
-    if (other) {
-      throw new Error(`${other} and ${abs} share the name "${key}"; ` +
-        "caption them in separate runs with their own --out, or rename one");
-    }
+    if (other) throw nameClash(other, abs, key);
     byStem.set(key, abs);
     out.push({ stem: key, path: abs });
   };
@@ -169,6 +173,53 @@ export function collectTargets(inputs: string[]): Target[] {
     }
   }
   return out;
+}
+
+/** The image behind each stored caption, keyed by stem. */
+export type Sources = Record<string, { path: string; sha256: string }>;
+
+/** Kept beside the captions, whose own shape other tools read. */
+const sourcesPath = (out: string) => `${out}.sources.json`;
+
+const hashOf = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * Check the captions in `out` against the images about to be captioned. A
+ * caption whose image has changed is removed from `existing`, so it is made
+ * again; one that belongs to a same-named image elsewhere is an error. Captions
+ * without a recorded image (an older or hand-made file) are taken as they are.
+ */
+export async function matchSources(
+  targets: Target[], existing: Record<string, string>, out: string,
+): Promise<Sources> {
+  const file = sourcesPath(out);
+  let sources: Sources = {};
+  if (existsSync(file)) {
+    try {
+      sources = JSON.parse(readFileSync(file, "utf8"));
+    } catch {
+      throw new Error(`${file} exists but is not valid JSON — move it aside`);
+    }
+  }
+  for (const { stem, path } of targets) {
+    if (!(stem in existing)) continue;
+    const known = sources[stem];
+    // An image that is gone cannot have changed; its caption still stands.
+    const sha256 = await readSource(path).then(hashOf, () => undefined);
+    if (known && known.sha256 !== sha256) {
+      if (known.path !== path) throw nameClash(known.path, path, stem);
+      if (sha256) delete existing[stem];
+    } else if (sha256) {
+      sources[stem] = { path, sha256 };
+    }
+  }
+  return sources;
+}
+
+/** Call after writing the captions: a source without its caption would vouch for an old one. */
+export function saveSources(out: string, sources: Sources): void {
+  writeFileSync(sourcesPath(out), JSON.stringify(
+    Object.fromEntries(Object.keys(sources).sort().map((k) => [k, sources[k]!])), null, 2) + "\n");
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -212,7 +263,7 @@ export async function captionAll(targets: Target[], opts: CaptionOptions = {}): 
           if (!text) throw new Error("model returned an empty caption");
           const caption = withTrigger(text, opts.trigger);
           captions[target.stem] = caption;
-          rec = { ...target, caption, ms: Date.now() - started };
+          rec = { ...target, caption, sha256: hashOf(bytes), ms: Date.now() - started };
           break;
         } catch (e) {
           // A batch log has one line per image; keep the per-key reasons in it.

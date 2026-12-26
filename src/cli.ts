@@ -16,7 +16,10 @@ import { probe, readSource, SourceError } from "./image.ts";
 import { RAMPS, RAMP_NAMES } from "./render.ts";
 import { ask, DEFAULT_MODEL, DEFAULT_PROMPT, FALLBACK_MODEL, resolveKeys } from "./vlm.ts";
 import { availableBackends, BACKENDS, ocrImage } from "./ocr.ts";
-import { captionAll, captionPrompt, collectTargets, shotTypeHistogram } from "./caption.ts";
+import {
+  captionAll, captionPrompt, collectTargets, matchSources, saveSources, shotTypeHistogram,
+} from "./caption.ts";
+import type { Sources } from "./caption.ts";
 import type { BackendName } from "./ocr.ts";
 
 const A = {
@@ -252,6 +255,7 @@ async function main() {
         die(`${outPath} exists but is not valid JSON — move it aside or pass --no-resume`);
       }
     }
+    const sources: Sources = existing ? await matchSources(targets, existing, outPath) : {};
     const todo = targets.filter((t) => !(existing && t.stem in existing));
 
     if (dryRun) {
@@ -274,14 +278,18 @@ async function main() {
     const acc: Record<string, string> = { ...(existing ?? {}) };
     // Sorted keys: this file is rewritten after every image, so stable ordering
     // keeps the diffs (and any git history of the dataset) readable.
-    const flush = async () => Bun.write(outPath, JSON.stringify(
-      Object.fromEntries(Object.keys(acc).sort().map((k) => [k, acc[k]!])), null, 2) + "\n");
+    const flush = async () => {
+      await Bun.write(outPath, JSON.stringify(
+        Object.fromEntries(Object.keys(acc).sort().map((k) => [k, acc[k]!])), null, 2) + "\n");
+      saveSources(outPath, sources);
+    };
 
     const run = await captionAll(targets, {
       trigger, extra, prompt, existing, concurrency, retries, model, keys: key,
       onResult: async (r, done, total) => {
         if (r.caption && !r.skipped) {
           acc[r.stem] = r.caption;
+          sources[r.stem] = { path: r.path, sha256: r.sha256! };
           await flush();
         }
         if (quiet) return;

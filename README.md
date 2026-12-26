@@ -67,6 +67,9 @@ see caption ./dataset                    # run it again — only new images cost
 - **Resumes by default.** Stems already in `--out` are skipped, and the file is
   rewritten after *every* image. A crash, a Ctrl-C or a rate limit costs one
   caption, not the run; adding images later costs only the additions.
+  `<out>.sources.json` records which image each caption belongs to: a changed
+  image is captioned again, and a same-named image from another folder stops the
+  run, so give each set its own `--out`.
 - **Failures are isolated.** A broken file is reported and left out of the JSON;
   re-running retries exactly those. Rate limits get exponential backoff, and the
   key chain rotates as usual.
