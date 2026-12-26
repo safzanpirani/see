@@ -63,6 +63,17 @@ describe("ocrImage", () => {
     await expect(ocrImage("/nope/missing.png")).rejects.toBeInstanceOf(SourceError);
   });
 
+  test("CLI: a second image is refused, a flag's value is not taken for one", () => {
+    const see = (...args: string[]) => {
+      const p = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "ocr", ...args]);
+      return { code: p.exitCode, stderr: p.stderr.toString() };
+    };
+    const two = see(TEXT, "/nope/page2.png");
+    expect(two.code).toBe(1);
+    expect(two.stderr).toContain("unexpected argument: /nope/page2.png");
+    expect(see("--lang", "en-US", "/nope/page1.png").stderr).toContain("no such file: /nope/page1.png");
+  }, 60_000);
+
   test("lines are trimmed and blank lines dropped", async () => {
     if (!(await availableBackends()).length) return;
     const r = await ocrImage(TEXT);

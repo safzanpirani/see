@@ -1,4 +1,7 @@
 import { expect, test, describe, afterEach } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ask, DEFAULT_MODEL, FALLBACK_MODEL, resolveKeys, sniffMime } from "../src/vlm.ts";
 
 const realFetch = globalThis.fetch;
@@ -145,5 +148,23 @@ describe("ask", () => {
     await ask(new Uint8Array([0x89]), { keys: "k1" });
     expect(init?.proxy).toBe(false);
     expect({ NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy }).toEqual(before);
+  });
+});
+
+describe("one image per call", () => {
+  test("CLI: a second image is refused instead of joining the question", () => {
+    const dir = mkdtempSync(join(tmpdir(), "see-ask-"));
+    for (const n of ["before", "after"]) writeFileSync(join(dir, `${n}.png`), "x");
+    // No key is reachable, so a call that gets past the arguments still stops before the network.
+    const see = (...args: string[]) => Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "../src/cli.ts"), ...args],
+      { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: dir } },
+    ).stderr.toString();
+    const refusal = "see reads one image per call";
+    expect(see("ask", "before.png", "after.png", "what changed?")).toContain(refusal);
+    expect(see("ask", "before.png", "https://example.com/after.png?v=2")).toContain(refusal);
+    expect(see("ask", "before.png", "is this the same as after.png")).not.toContain(refusal);
+    expect(see("ask", "before.png", "missing.png", "is what the title says?")).not.toContain(refusal);
+    rmSync(dir, { recursive: true });
   });
 });

@@ -10,6 +10,8 @@
  * The ASCII render is local, instant and free; the VLM is the fallback for
  * anything the ramp cannot carry (small text, photos, undecodable formats).
  */
+import { existsSync } from "node:fs";
+import { extname } from "node:path";
 import { view, VIEW_DEFAULTS, MODES } from "./core.ts";
 import type { Mode, ViewOptions } from "./core.ts";
 import { probe, readSource, SourceError } from "./image.ts";
@@ -17,7 +19,7 @@ import { RAMPS, RAMP_NAMES } from "./render.ts";
 import { ask, DEFAULT_MODEL, DEFAULT_PROMPT, FALLBACK_MODEL, resolveKeys } from "./vlm.ts";
 import { availableBackends, BACKENDS, ocrImage } from "./ocr.ts";
 import {
-  captionAll, captionPrompt, collectTargets, matchSources, saveSources, shotTypeHistogram,
+  captionAll, captionPrompt, collectTargets, IMAGE_EXTS, matchSources, saveSources, shotTypeHistogram,
 } from "./caption.ts";
 import type { Sources } from "./caption.ts";
 import type { BackendName } from "./ocr.ts";
@@ -186,6 +188,17 @@ async function askVlm(
   return r.text;
 }
 
+/** Everything after the source is the question; an image named there would never be sent. */
+function questionFrom(args: string[]): string {
+  const next = args[0] ?? "";
+  const isUrl = /^https?:\/\/\S+$/i.test(next);
+  const ext = extname(isUrl ? next.replace(/[?#].*$/, "") : next).toLowerCase();
+  if (IMAGE_EXTS.includes(ext) && (isUrl || existsSync(next))) {
+    die(`unexpected image: ${next} (see reads one image per call)`);
+  }
+  return args.join(" ").trim() || DEFAULT_PROMPT;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length === 0 || pullFlag(args, "-h", "--help", "help")) {
@@ -347,7 +360,6 @@ async function main() {
         : A.y("none — install tesseract, or `bun add tesseract.js`"));
       if (!args.length) return;
     }
-    const src = args.find((a) => !a.startsWith("-") || a === "-") ?? die("ocr needs an image");
     const backendRaw = pullVal(args, ["--backend"]);
     const backend = backendRaw === undefined || backendRaw === true
       ? undefined
@@ -359,6 +371,9 @@ async function main() {
     const languages = langRaw === undefined || langRaw === true
       ? undefined
       : String(langRaw).split(",").map((l) => l.trim()).filter(Boolean);
+    const images = args.filter((a) => !a.startsWith("-") || a === "-");
+    const src = images[0] ?? die("ocr needs an image");
+    if (images.length > 1) die(`unexpected argument: ${images[1]} (see reads one image per call)`);
     const r = await ocrImage(src, { backend, languages });
     const payload = json
       ? JSON.stringify({ source: src, backend: r.backend, ms: r.ms, lines: r.lines }, null, 2)
@@ -373,7 +388,7 @@ async function main() {
   if (args[0] === "ask") {
     args.shift();
     const src = args.shift() ?? die("ask needs an image");
-    const question = args.join(" ").trim() || DEFAULT_PROMPT;
+    const question = questionFrom(args);
     const answer = await askVlm(src, question, { model, key, quiet });
     const payload = json ? JSON.stringify({ source: src, question, answer }, null, 2) : answer;
     if (out && out !== true) await Bun.write(String(out), payload + "\n");
