@@ -1,5 +1,5 @@
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -82,10 +82,11 @@ describe("converting a container Gemini does not take", () => {
 
   test("other content with the size and time of the old one is converted again", async () => {
     const path = clip("same-stat", "red");
-    const { atime, mtime } = statSync(path);
+    const time = new Date(1_700_000_000_000);
+    utimesSync(path, time, time);
     expect(readFileSync(await converted(path), "utf8")).toBe("red");
     writeFileSync(path, "tan");
-    utimesSync(path, atime, mtime);
+    utimesSync(path, time, time);
     expect(readFileSync(await converted(path), "utf8")).toBe("tan");
   });
 
